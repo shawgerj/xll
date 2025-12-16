@@ -264,7 +264,6 @@ where
             .get_value_cf_valuelog_opt(opts, cf, &data_key)
             .map_err(|e| self.handle_get_value_error(e, "", key))
     }
-
 }
 
 impl<S> RegionSnapshot<S>

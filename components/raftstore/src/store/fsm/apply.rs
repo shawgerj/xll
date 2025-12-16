@@ -514,7 +514,7 @@ where
             self.prepare_for(delegate);
             delegate.last_flush_applied_index = delegate.apply_state.get_applied_index()
         }
-        self.kv_wb_last_bytes = self.kv_wb().ghost_size() as u64;
+        self.kv_wb_last_bytes = self.kv_wb().data_size() as u64;
         self.kv_wb_last_keys = self.kv_wb().count() as u64;
         self.kv_wb_wotr_last_bytes = self.kv_wb_wotr().data_size() as u64;
         self.kv_wb_wotr_last_keys = self.kv_wb_wotr().count() as u64;
@@ -568,7 +568,7 @@ where
             let mut write_opts = engine_traits::WriteOptions::new();
             write_opts.set_sync(false);
             write_opts.set_disable_wal(true);
-            self.kv_wb().write_opt(&write_opts).unwrap_or_else(|e| {
+            self.kv_wb().write_valuelog(&write_opts).unwrap_or_else(|e| {
                 panic!("failed to write to engine: {:?}", e);
             });
             self.perf_context.report_metrics();
@@ -584,7 +584,6 @@ where
             }
             self.kv_wb_last_bytes = 0;
             self.kv_wb_last_keys = 0;
-	    self.kv_wb_mut().zero_ghost_size();
         }
         if !self.delete_ssts.is_empty() {
             let tag = self.tag.clone();
@@ -639,7 +638,7 @@ where
     }
 
     pub fn delta_bytes(&self) -> u64 {
-        self.kv_wb().ghost_size() as u64 - self.kv_wb_last_bytes
+        self.kv_wb().data_size() as u64 - self.kv_wb_last_bytes
     }
 
     pub fn delta_keys(&self) -> u64 {
@@ -1583,111 +1582,42 @@ where
         ctx: &mut ApplyContext<EK, W>,
         req: &Request,
     ) -> Result<()> {
-        let lockey = keys::raft_log_key(self.region_id(), ctx.exec_log_index);
-        
         let (key, value) = (req.get_put().get_key(), req.get_put().get_value());
-        let sizebytes = ctx.get_entry_size();
-
-	// SHAWGERJ OLD: see below
-        // offset from start of WOTR logentry is equal to:
-        // 24 bytes fixed-width of WOTR item_header +
-        // 19 bytes fixed-width beginning of Entry protobuf + 
-        // size of Entry key +
-        // varint size for entry bytes field
-        // the offset of the value field in Put<key, value>
-
-	//        let value_offset: u64 = req.get_put().get_value_offset() + 19 + 24 + sizebytes as u64 + lockey.len() as u64;
-	
-	// SHAWGERJ NEW: no longer need WOTR item_header and size of Entry key
-	let orig_valuesize: u64 = req.get_put().get_value().len() as u64;
-	let value_offset: u64 = req.get_put().get_value_offset() + 19 + sizebytes as u64;
-        let value_length: u64 = value.len().try_into().unwrap();
-        
-        // region key range has no data prefix, so we must use origin key to check.
         util::check_key_in_region(key, &self.region)?;
 
         keys::data_key_with_buffer(key, &mut ctx.key_buffer);
         let key = ctx.key_buffer.as_slice();
-
-        // finer-scoped lock...
-	let offset = {
-            let mut locs = ctx.data_locations.lock().unwrap();
-	    locs.get(&lockey.to_vec()).copied()
-	};
-        if let Some(offset) = offset {
-            let logoffset: u64 = offset as u64 + value_offset;
-	    let locator: [u8; 16] = unsafe {
-		mem::transmute([logoffset, value_length])
-	    };
-	    
-            self.metrics.size_diff_hint += key.len() as i64;
-            self.metrics.size_diff_hint += orig_valuesize as i64;
-            if !req.get_put().get_cf().is_empty() {
-                let cf = req.get_put().get_cf();
-                // TODO: don't allow write preseved cfs.
-                if cf == CF_LOCK {
-                    self.metrics.lock_cf_written_bytes += key.len() as u64;
-                    self.metrics.lock_cf_written_bytes += value.len() as u64;
-                }
-                // TODO: check whether cf exists or not.
-                ctx.kv_wb.put_cf(cf, key, &locator).unwrap_or_else(|e| {
-                    panic!(
-                        "{} failed to write ({}, {}) to cf {}: {:?}",
-                        self.tag,
-                        log_wrappers::Value::key(key),
-                        log_wrappers::Value::value(&locator),
-                        cf,
-                        e
-                    )
-                });
-		ctx.kv_wb.add_to_ghost_size(orig_valuesize as usize);
-            } else {
-                ctx.kv_wb.put(key, &locator).unwrap_or_else(|e| {
-                    panic!(
-                        "{} failed to write ({}, {}): {:?}",
-                        self.tag,
-                        log_wrappers::Value::key(key),
-                        log_wrappers::Value::value(&locator),
-                        e
-                    );
-                });
-		ctx.kv_wb.add_to_ghost_size(orig_valuesize as usize);
+        
+        self.metrics.size_diff_hint += key.len() as i64;
+        self.metrics.size_diff_hint += value.len() as i64;
+        if !req.get_put().get_cf().is_empty() {
+            let cf = req.get_put().get_cf();
+            // TODO: don't allow write preseved cfs.
+            if cf == CF_LOCK {
+                self.metrics.lock_cf_written_bytes += key.len() as u64;
+                self.metrics.lock_cf_written_bytes += value.len() as u64;
             }
+            // TODO: check whether cf exists or not.
+            ctx.kv_wb.put_cf(cf, key, &value).unwrap_or_else(|e| {
+                panic!(
+                    "{} failed to write ({}, {}) to cf {}: {:?}",
+                    self.tag,
+                    log_wrappers::Value::key(key),
+                    log_wrappers::Value::value(&value),
+                    cf,
+                    e
+                )
+            });
         } else {
-	    info!("unusual wotr write. {:?} not found", &lockey.to_vec());
-            // this will probably have to change because we should be
-            // writing to WOTR. Different write batch?
-            self.metrics.size_diff_hint += key.len() as i64;
-            self.metrics.size_diff_hint += value.len() as i64;
-            if !req.get_put().get_cf().is_empty() {
-                let cf = req.get_put().get_cf();
-                // TODO: don't allow write preseved cfs.
-                if cf == CF_LOCK {
-                    self.metrics.lock_cf_written_bytes += key.len() as u64;
-                    self.metrics.lock_cf_written_bytes += value.len() as u64;
-                }
-                // TODO: check whether cf exists or not.
-                ctx.kv_wb_wotr.put_cf(cf, key, value).unwrap_or_else(|e| {
-                    panic!(
-                        "{} failed to write ({}, {}) to cf {}: {:?}",
-                        self.tag,
-                        log_wrappers::Value::key(key),
-                        log_wrappers::Value::value(value),
-                        cf,
-                        e
-                    )
-                });
-            } else {
-                ctx.kv_wb_wotr.put(key, value).unwrap_or_else(|e| {
-                    panic!(
-                        "{} failed to write ({}, {}): {:?}",
-                        self.tag,
-                        log_wrappers::Value::key(key),
-                        log_wrappers::Value::value(value),
-                        e
-                    );
-                });
-            }
+            ctx.kv_wb.put(key, value).unwrap_or_else(|e| {
+                panic!(
+                    "{} failed to write ({}, {}): {:?}",
+                    self.tag,
+                    log_wrappers::Value::key(key),
+                    log_wrappers::Value::value(&value),
+                    e
+                );
+            });
         }
 
         Ok(())
@@ -3420,23 +3350,6 @@ where
             }
         }
 
-        // shawgerj we need to make sure all entries have a location in hashmap
-//         for entry in &entries {
-//             let lockey = keys::raft_log_key(self.delegate.region_id(), entry.index);
-//             let mut locs = apply_ctx.data_locations.lock().unwrap();
-//             match locs.get(&lockey.to_vec()) {
-//                 Some(offset) => continue,
-//                 None => {
-//                     if let Some(logoffset) = self.delegate.raft_engine.get_entry_location(&lockey.to_vec()) {
-//                         locs.insert(lockey.to_vec(), logoffset as usize);
-// //                        println!("read back from raft: {} ", &logoffset);
-//                     } else {
-//                         println!("no raft entry found...");
-//                     }
-//                 }
-//             }
-//         }
-        
         if dangle_size > 0 {
             MEMTRACE_ENTRY_CACHE.trace(TraceEvent::Sub(dangle_size));
             RAFT_ENTRIES_CACHES_GAUGE.sub(dangle_size as i64);

@@ -73,7 +73,7 @@ impl<'a, S: Snapshot> RawStore<S> {
         key_only: bool,
     ) -> Result<Vec<Result<KvPair>>> {
         let mut option = IterOptions::default();
-	option.set_use_wotr(true);
+	option.set_use_wotr(false);
         if let Some(end) = end_key {
             option.set_upper_bound(end.as_encoded(), DATA_KEY_PREFIX_LEN);
         }
@@ -109,7 +109,7 @@ impl<'a, S: Snapshot> RawStore<S> {
         key_only: bool,
     ) -> Result<Vec<Result<KvPair>>> {
         let mut option = IterOptions::default();
-	option.set_use_wotr(true);
+	option.set_use_wotr(false);
         if let Some(end) = end_key {
             option.set_lower_bound(end.as_encoded(), DATA_KEY_PREFIX_LEN);
         }
@@ -166,7 +166,7 @@ impl<'a, S: Snapshot> RawStoreInner<S> {
     ) -> Result<Option<Vec<u8>>> {
         // no scan_count for this kind of op.
         let key_len = key.as_encoded().len();        
-        self.snapshot.get_cf_wotr(cf, key).map(|value| {
+        self.snapshot.get_cf_valuelog(cf, key).map(|value| {
             stats.data.flow_stats.read_keys = 1;
             stats.data.flow_stats.read_bytes =
                 key_len + value.as_ref().map(|v| v.len()).unwrap_or(0);
@@ -213,7 +213,10 @@ impl<'a, S: Snapshot> RawStoreInner<S> {
                 if key_only {
                     vec![]
                 } else {
-                    cursor.value(statistics).to_owned()
+//		    dbg!(cursor.key(statistics));
+		    let currkey = Key::from_encoded(cursor.key(statistics).to_vec());
+		    let currval = self.snapshot.get_cf_valuelog(cf, &currkey).map(|value| { value });
+		    currval.unwrap().unwrap()
                 },
             )));
             if pairs.len() < limit {
@@ -268,7 +271,9 @@ impl<'a, S: Snapshot> RawStoreInner<S> {
                 if key_only {
                     vec![]
                 } else {
-                    cursor.value(statistics).to_owned()
+		    let currkey = Key::from_encoded(cursor.key(statistics).to_vec());
+		    let currval = self.snapshot.get_cf_valuelog(cf, &currkey).map(|value| { value });
+		    currval.unwrap().unwrap()
                 },
             )));
             if pairs.len() < limit {

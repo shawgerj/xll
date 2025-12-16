@@ -485,17 +485,6 @@ where
 
         self.batch.before_write_to_db(&self.metrics);
         
-        //let mut key_queue = self.written_keys.lock().unwrap();
-        let keys: Vec<Vec<u8>> = self.engines.raft.get_keys(&self.batch.raft_wb)
-	    .unwrap()
-	    .into_iter()
-	    .map(|slice| slice.to_vec())
-	    .collect();
-	//info!("length of keys in write batch: {}", keys.len());
-        //for k in keys {
-        //    key_queue.push_back(k.to_vec());
-        //}
-
         fail_point!("raft_before_save");
 
         let mut write_kv_time = 0f64;
@@ -508,7 +497,7 @@ where
             let mut write_opts = WriteOptions::new();
             write_opts.set_sync(true);
             // TODO: Add perf context
-            self.batch.kv_wb.write_opt(&write_opts).unwrap_or_else(|e| {
+            self.batch.kv_wb.write_valuelog(&write_opts).unwrap_or_else(|e| {
                 panic!(
                     "store {}: {} failed to write to kv engine: {:?}",
                     self.store_id, self.tag, e
@@ -534,7 +523,7 @@ where
             };
             raft_before_save_on_store_1();
 
-            let (size, offsets) = self.engines
+            let (size, _offsets) = self.engines
                 .raft
                 .consume(
                     &mut self.batch.raft_wb,
@@ -546,20 +535,6 @@ where
                         self.store_id, self.tag, e
                     );
                 });
-
-            // pair offsets to keys we have inserted and add to hashmap
-            let mut locs = self.data_locations.lock().unwrap();
-            for (o, k) in offsets.iter().zip(keys.iter()) {
-//	        info!("inserting k: {:?} => o: {}", k, *o);
-	        locs.insert(k.to_vec(), *o);
-                //let key = key_queue.pop_front();
-                //match key {
-                //    Some(k) => { locs.insert(k.to_vec(), o); },
-                //    None => {
-                //        panic!("tried to match an offset but missing key");
-                //    }
-                //};
-            }
 
             // shrink (split up operation from original)
             self.engines.raft.shrink(

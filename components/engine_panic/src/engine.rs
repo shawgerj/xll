@@ -55,6 +55,7 @@ impl Peekable for PanicEngine {
     ) -> Result<Option<Self::DBVector>> {
         panic!()
     }
+
 }
 
 impl SyncMutable for PanicEngine {

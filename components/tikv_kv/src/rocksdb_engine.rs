@@ -241,10 +241,10 @@ impl Snapshot for Arc<RocksSnapshot> {
         Ok(v.map(|v| v.to_vec()))
     }
 
-    fn get_cf_wotr(&self, cf: CfName, key: &Key) -> Result<Option<Value>> {
-        trace!("RocksSnapshot: get_cf_wotr"; "cf" => cf, "key" => %key);
-        let v = self.get_value_cf_valuelog(cf, key.as_encoded())?;
-        Ok(v.map(|v| v.to_vec()))
+    fn get_cf_valuelog(&self, cf: CfName, key: &Key) -> Result<Option<Value>> {
+        trace!("RocksSnapshot: get_cf_valuelog"; "cf" => cf, "key" => %key);
+	let v = self.get_value_cf_valuelog(cf, key.as_encoded())?;
+	Ok(v.map(|v| v.to_vec()))
     }
 
     fn get_cf_opt(&self, opts: ReadOptions, cf: CfName, key: &Key) -> Result<Option<Value>> {

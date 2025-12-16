@@ -34,7 +34,6 @@ impl WriteBatchExt for RocksEngine {
 pub struct RocksWriteBatch {
     db: Arc<DB>,
     wb: RawWriteBatch,
-    ghostsize: usize,
 }
 
 impl RocksWriteBatch {
@@ -42,7 +41,6 @@ impl RocksWriteBatch {
         RocksWriteBatch {
             db,
             wb: RawWriteBatch::default(),
-	    ghostsize: 0,
         }
     }
 
@@ -56,11 +54,11 @@ impl RocksWriteBatch {
         } else {
             RawWriteBatch::with_capacity(cap)
         };
-        RocksWriteBatch { db, wb, ghostsize: 0 }
+        RocksWriteBatch { db, wb }
     }
 
     pub fn from_raw(db: Arc<DB>, wb: RawWriteBatch) -> RocksWriteBatch {
-        RocksWriteBatch { db, wb, ghostsize: 0 }
+        RocksWriteBatch { db, wb }
     }
 
     pub fn get_db(&self) -> &DB {
@@ -80,8 +78,9 @@ impl engine_traits::WriteBatch<RocksEngine> for RocksWriteBatch {
     fn write_opt(&self, opts: &WriteOptions) -> Result<()> {
         let opt: RocksWriteOptions = opts.into();
         self.get_db()
-            .write_opt(self.as_inner(), &opt.into_raw())
-            .map_err(Error::Engine)
+            .write_wotr(self.as_inner(), &opt.into_raw())
+            .map_err(Error::Engine);
+	Ok(())
     }
 
     fn write_valuelog(&self, opts: &WriteOptions) -> Result<Vec<usize>> {
@@ -93,18 +92,6 @@ impl engine_traits::WriteBatch<RocksEngine> for RocksWriteBatch {
 
     fn data_size(&self) -> usize {
         self.wb.data_size()
-    }
-
-    fn ghost_size(&self) -> usize {
-	self.ghostsize
-    }
-
-    fn add_to_ghost_size(&mut self, n: usize) {
-	self.ghostsize += n;
-    }
-
-    fn zero_ghost_size(&mut self) {
-	self.ghostsize = 0;
     }
 
     fn count(&self) -> usize {
@@ -264,18 +251,6 @@ impl engine_traits::WriteBatch<RocksEngine> for RocksWriteBatchVec {
 
     fn data_size(&self) -> usize {
         self.wbs.iter().fold(0, |a, b| a + b.data_size())
-    }
-
-    fn ghost_size(&self) -> usize {
-        todo!()
-    }
-
-    fn add_to_ghost_size(&mut self, n: usize) {
-        todo!()
-    }
-
-    fn zero_ghost_size(&mut self) {
-        todo!()
     }
 
     fn count(&self) -> usize {

@@ -17,9 +17,8 @@ impl RangePropertiesExt for RocksEngine {
                 // CF_LOCK doesn't have RangeProperties until v4.0, so we swallow the error for
                 // backward compatibility.
                 .or_else(|e| if cfname == &CF_LOCK { Ok(0) } else { Err(e) })?;
-        }
-        Ok(keys)
-
+	}
+	Ok(keys)
         // try to get from RangeProperties first.
         // match self.get_range_approximate_keys_cf(CF_WRITE, range, large_threshold) {
         //     Ok(v) => {
@@ -35,7 +34,6 @@ impl RangePropertiesExt for RocksEngine {
         // let end = &range.end_key;
         // let (_, keys) =
         //     get_range_entries_and_versions(self, CF_WRITE, start, end).unwrap_or_default();
-        // Ok(keys)
     }
 
     fn get_range_approximate_keys_cf(
