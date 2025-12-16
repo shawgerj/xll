@@ -928,6 +928,21 @@ impl TitanDBConfig {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct ValueLogConfig {
+    pub path: String,
+}
+
+impl Default for ValueLogConfig {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1038,7 +1053,7 @@ impl Default for DbConfig {
             writable_file_max_buffer_size: ReadableSize::mb(1),
             use_direct_io_for_flush_and_compaction: false,
             enable_pipelined_write: true,
-            enable_multi_batch_write: true,
+            enable_multi_batch_write: false,
             enable_unordered_write: false,
             defaultcf: DefaultCfConfig::default(),
             writecf: WriteCfConfig::default(),
@@ -1097,10 +1112,11 @@ impl DbConfig {
         opts.set_use_direct_io_for_flush_and_compaction(
             self.use_direct_io_for_flush_and_compaction,
         );
-        opts.enable_pipelined_write(
-            (self.enable_pipelined_write || self.enable_multi_batch_write)
-                && !self.enable_unordered_write,
-        );
+//        opts.enable_pipelined_write(
+//           (self.enable_pipelined_write || self.enable_multi_batch_write)
+//                && !self.enable_unordered_write,
+//        );
+	opts.enable_pipelined_write(self.enable_pipelined_write);
         opts.enable_multi_batch_write(self.enable_multi_batch_write);
         opts.enable_unordered_write(self.enable_unordered_write);
         opts.add_event_listener(RocksEventListener::new("kv"));
@@ -2534,6 +2550,9 @@ pub struct TiKvConfig {
     pub raft_engine: RaftEngineConfig,
 
     #[online_config(skip)]
+    pub valuelog: ValueLogConfig,
+
+    #[online_config(skip)]
     pub security: SecurityConfig,
 
     #[online_config(skip)]
@@ -2588,6 +2607,7 @@ impl Default for TiKvConfig {
             rocksdb: DbConfig::default(),
             raftdb: RaftDbConfig::default(),
             raft_engine: RaftEngineConfig::default(),
+            valuelog: ValueLogConfig::default(),
             storage: StorageConfig::default(),
             security: SecurityConfig::default(),
             import: ImportConfig::default(),
@@ -2603,6 +2623,17 @@ impl Default for TiKvConfig {
 }
 
 impl TiKvConfig {
+    pub fn infer_valuelog_path(&self, data_dir: Option<&str>) -> Result<String, Box<dyn Error>> {
+        //        if self.valuelog.path.is_empty() {
+        let data_dir = data_dir.unwrap_or(&self.storage.data_dir);
+        let p = config::canonicalize_path(data_dir).unwrap();
+        Ok(format!("{}/{}", p, "valuelog.txt"))
+        // } else {
+        //     let p = config::canonicalize_path(&self.valuelog.path).unwrap();
+        //     Ok(format!("{}/{}", p, "valuelog.txt"))
+        // }
+    }
+
     pub fn infer_raft_db_path(&self, data_dir: Option<&str>) -> Result<String, Box<dyn Error>> {
         if self.raft_store.raftdb_path.is_empty() {
             let data_dir = data_dir.unwrap_or(&self.storage.data_dir);
@@ -2640,6 +2671,7 @@ impl TiKvConfig {
                 .to_owned();
         }
 
+        self.valuelog.path = self.infer_valuelog_path(None)?;
         self.raft_store.raftdb_path = self.infer_raft_db_path(None)?;
         self.raft_engine.config.dir = self.infer_raft_engine_path(None)?;
 

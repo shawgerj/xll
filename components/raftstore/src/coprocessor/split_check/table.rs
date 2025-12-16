@@ -184,6 +184,7 @@ fn last_key_of_region(db: &impl KvEngine, region: &Region) -> Result<Option<Vec<
         Some(KeyBuilder::from_vec(start_key, 0, 0)),
         Some(KeyBuilder::from_vec(end_key, 0, 0)),
         false,
+	false,
     );
     let mut iter = box_try!(db.iterator_cf_opt(CF_WRITE, iter_opt));
 
@@ -261,7 +262,7 @@ mod tests {
             .prefix("test_last_key_of_region")
             .tempdir()
             .unwrap();
-        let engine = new_engine(path.path().to_str().unwrap(), None, ALL_CFS, None).unwrap();
+        let engine = new_engine(path.path(), None, ALL_CFS, None).unwrap();
 
         let mut region = Region::default();
         region.set_id(1);
@@ -314,7 +315,7 @@ mod tests {
             .prefix("test_table_check_observer")
             .tempdir()
             .unwrap();
-        let engine = new_engine(path.path().to_str().unwrap(), None, ALL_CFS, None).unwrap();
+        let engine = new_engine(path.path(), None, ALL_CFS, None).unwrap();
 
         let mut region = Region::default();
         region.set_id(1);

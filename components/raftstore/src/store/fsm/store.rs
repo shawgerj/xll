@@ -3,8 +3,8 @@
 // #[PerformanceCriticalPath]
 use std::cell::Cell;
 use std::cmp::{Ord, Ordering as CmpOrdering};
-use std::collections::BTreeMap;
 use std::collections::Bound::{Excluded, Included, Unbounded};
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -420,6 +420,7 @@ where
     pub sync_write_worker: Option<WriteWorker<EK, ER, RaftRouter<EK, ER>, T>>,
     pub io_reschedule_concurrent_count: Arc<AtomicUsize>,
     pub pending_latency_inspect: Vec<util::LatencyInspector>,
+    pub data_locations: Arc<Mutex<HashMap<Vec<u8>, usize>>>,
 }
 
 impl<EK, ER, T> PollContext<EK, ER, T>
@@ -892,6 +893,18 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> PollHandler<PeerFsm<EK, ER>, St
                 }
             }
 
+            // println!(
+            //     "append: curr {} prev {}",
+            //     self.poll_ctx.raft_metrics.ready.append, self.previous_metrics.append
+            // );
+            // println!(
+            //     "message: curr {} prev {}",
+            //     self.poll_ctx.raft_metrics.ready.message, self.previous_metrics.message
+            // );
+            // println!(
+            //     "snapshot: curr {} prev {}",
+            //     self.poll_ctx.raft_metrics.ready.snapshot, self.previous_metrics.snapshot
+            // );
             slow_log!(
                 dur,
                 "{} handle {} pending peers include {} ready, {} entries, {} messages and {} \
@@ -899,9 +912,11 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> PollHandler<PeerFsm<EK, ER>, St
                 self.tag,
                 self.poll_ctx.pending_count,
                 self.poll_ctx.ready_count,
-                self.poll_ctx.raft_metrics.ready.append - self.previous_metrics.append,
-                self.poll_ctx.raft_metrics.ready.message - self.previous_metrics.message,
-                self.poll_ctx.raft_metrics.ready.snapshot - self.previous_metrics.snapshot
+                0,
+                0,
+                0 // self.poll_ctx.raft_metrics.ready.append - self.previous_metrics.append,
+                  // self.poll_ctx.raft_metrics.ready.message - self.previous_metrics.message,
+                  // self.poll_ctx.raft_metrics.ready.snapshot - self.previous_metrics.snapshot
             );
         }
 
@@ -953,6 +968,8 @@ pub struct RaftPollerBuilder<EK: KvEngine, ER: RaftEngine, T> {
     feature_gate: FeatureGate,
     write_senders: Vec<Sender<WriteMsg<EK, ER>>>,
     io_reschedule_concurrent_count: Arc<AtomicUsize>,
+    pub data_locations: Arc<Mutex<HashMap<Vec<u8>, usize>>>,
+    pub key_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
 }
 
 impl<EK: KvEngine, ER: RaftEngine, T> RaftPollerBuilder<EK, ER, T> {
@@ -977,7 +994,7 @@ impl<EK: KvEngine, ER: RaftEngine, T> RaftPollerBuilder<EK, ER, T> {
         let mut merging_count = 0;
         let mut meta = self.store_meta.lock().unwrap();
         let mut replication_state = self.global_replication_state.lock().unwrap();
-        kv_engine.scan_cf(CF_RAFT, start_key, end_key, false, |key, value| {
+        kv_engine.scan_cf(CF_RAFT, start_key, end_key, false, false, |key, value| {
             let (region_id, suffix) = box_try!(keys::decode_region_meta_key(key));
             if suffix != keys::REGION_STATE_SUFFIX {
                 return Ok(true);
@@ -1142,6 +1159,8 @@ where
                 self.router.clone(),
                 self.trans.clone(),
                 &self.cfg,
+                self.data_locations.clone(),
+                self.key_queue.clone(),
             ))
         } else {
             None
@@ -1186,6 +1205,7 @@ where
             sync_write_worker,
             io_reschedule_concurrent_count: self.io_reschedule_concurrent_count.clone(),
             pending_latency_inspect: vec![],
+            data_locations: self.data_locations.clone(),
         };
         ctx.update_ticks_timeout();
         let tag = format!("[store {}]", ctx.store.get_id());
@@ -1235,6 +1255,8 @@ where
             feature_gate: self.feature_gate.clone(),
             write_senders: self.write_senders.clone(),
             io_reschedule_concurrent_count: self.io_reschedule_concurrent_count.clone(),
+            data_locations: self.data_locations.clone(),
+            key_queue: self.key_queue.clone(),
         }
     }
 }
@@ -1304,6 +1326,8 @@ impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
         concurrency_manager: ConcurrencyManager,
         collector_reg_handle: CollectorRegHandle,
         health_service: Option<HealthService>,
+        data_locations: Arc<Mutex<HashMap<Vec<u8>, usize>>>,
+        key_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         // TODO: we can get cluster meta regularly too later.
@@ -1380,8 +1404,15 @@ impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
             .background_worker
             .start("consistency-check", consistency_check_runner);
 
-        self.store_writers
-            .spawn(meta.get_id(), &engines, &self.router, &trans, &cfg)?;
+        self.store_writers.spawn(
+            meta.get_id(),
+            &engines,
+            &self.router,
+            &trans,
+            &cfg,
+            data_locations.clone(),
+            key_queue.clone(),
+        )?;
 
         let mut builder = RaftPollerBuilder {
             cfg,
@@ -1406,6 +1437,8 @@ impl<EK: KvEngine, ER: RaftEngine> RaftBatchSystem<EK, ER> {
             feature_gate: pd_client.feature_gate().clone(),
             write_senders: self.store_writers.senders().clone(),
             io_reschedule_concurrent_count: Arc::new(AtomicUsize::new(0)),
+            data_locations,
+            key_queue,
         };
         let region_peers = builder.init()?;
         let engine = builder.engines.kv.clone();

@@ -34,6 +34,7 @@ impl WriteBatchExt for RocksEngine {
 pub struct RocksWriteBatch {
     db: Arc<DB>,
     wb: RawWriteBatch,
+    ghostsize: usize,
 }
 
 impl RocksWriteBatch {
@@ -41,6 +42,7 @@ impl RocksWriteBatch {
         RocksWriteBatch {
             db,
             wb: RawWriteBatch::default(),
+	    ghostsize: 0,
         }
     }
 
@@ -54,11 +56,11 @@ impl RocksWriteBatch {
         } else {
             RawWriteBatch::with_capacity(cap)
         };
-        RocksWriteBatch { db, wb }
+        RocksWriteBatch { db, wb, ghostsize: 0 }
     }
 
     pub fn from_raw(db: Arc<DB>, wb: RawWriteBatch) -> RocksWriteBatch {
-        RocksWriteBatch { db, wb }
+        RocksWriteBatch { db, wb, ghostsize: 0 }
     }
 
     pub fn get_db(&self) -> &DB {
@@ -82,8 +84,27 @@ impl engine_traits::WriteBatch<RocksEngine> for RocksWriteBatch {
             .map_err(Error::Engine)
     }
 
+    fn write_valuelog(&self, opts: &WriteOptions) -> Result<Vec<usize>> {
+        let opt: RocksWriteOptions = opts.into();
+        self.get_db()
+            .write_wotr(self.as_inner(), &opt.into_raw())
+            .map_err(Error::Engine)
+    }
+
     fn data_size(&self) -> usize {
         self.wb.data_size()
+    }
+
+    fn ghost_size(&self) -> usize {
+	self.ghostsize
+    }
+
+    fn add_to_ghost_size(&mut self, n: usize) {
+	self.ghostsize += n;
+    }
+
+    fn zero_ghost_size(&mut self) {
+	self.ghostsize = 0;
     }
 
     fn count(&self) -> usize {
@@ -152,7 +173,7 @@ impl Mutable for RocksWriteBatch {
     }
 }
 
-/// `RocksWriteBatchVec` is for method `multi_batch_write` of RocksDB, which splits a large WriteBatch
+/// `RocksWriteBatchVec` is for method `multibatch_write` of RocksDB, which splits a large WriteBatch
 /// into many smaller ones and then any thread could help to deal with these small WriteBatch when it
 /// is calling `AwaitState` and wait to become leader of WriteGroup. `multi_batch_write` will perform
 /// much better than traditional `pipelined_write` when TiKV writes very large data into RocksDB. We
@@ -192,6 +213,10 @@ impl RocksWriteBatchVec {
         self.db.as_ref()
     }
 
+    pub fn get_index(&self) -> usize {
+        self.index
+    }
+    
     /// `check_switch_batch` will split a large WriteBatch into many smaller ones. This is to avoid
     /// a large WriteBatch blocking write_thread too long.
     fn check_switch_batch(&mut self) {
@@ -224,8 +249,33 @@ impl engine_traits::WriteBatch<RocksEngine> for RocksWriteBatchVec {
         }
     }
 
+    fn write_valuelog(&self, opts: &WriteOptions) -> Result<Vec<usize>> {
+        let opt: RocksWriteOptions = opts.into();
+        if self.index > 0 {
+            self.get_db()
+                .multib_write_wotr(self.as_inner(), &opt.into_raw())
+                .map_err(Error::Engine)
+        } else {
+            self.get_db()
+                .write_wotr(&self.wbs[0], &opt.into_raw())
+                .map_err(Error::Engine)
+        }
+    }
+
     fn data_size(&self) -> usize {
         self.wbs.iter().fold(0, |a, b| a + b.data_size())
+    }
+
+    fn ghost_size(&self) -> usize {
+        todo!()
+    }
+
+    fn add_to_ghost_size(&mut self, n: usize) {
+        todo!()
+    }
+
+    fn zero_ghost_size(&mut self) {
+        todo!()
     }
 
     fn count(&self) -> usize {
@@ -322,10 +372,12 @@ impl Mutable for RocksWriteBatchVec {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use super::super::util::new_engine_opt;
     use super::super::RocksDBOptions;
     use super::*;
-    use engine_traits::WriteBatch;
+    use crate::{RocksWOTR};
+    use engine_traits::{WOTR, WOTRExt, WriteBatch, Peekable, KvEngine};
     use rocksdb::DBOptions as RawDBOptions;
     use tempfile::Builder;
 
@@ -363,4 +415,226 @@ mod tests {
         wb.clear();
         assert!(!wb.should_write_to_engine());
     }
+
+    #[test]
+    fn test_wotr_write() {
+        let path = Builder::new()
+            .prefix("test-wotr-write")
+            .tempdir().
+            unwrap();
+                    
+        let w = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+        let opt = RawDBOptions::default();
+        let mut engine = new_engine_opt(
+            path.path().join("db").to_str().unwrap(),
+            RocksDBOptions::from_raw(opt),
+            vec![],
+        ).unwrap();
+
+        assert!(engine.register_valuelog(w.clone(), false).is_ok());
+
+        let mut wb = engine.write_batch();
+        wb.put(b"k1", b"v1111");
+        wb.put(b"k2", b"v2222");
+        // assert wb length is 2?
+        let offsets = wb.write_valuelog(&WriteOptions::new()).unwrap();
+        assert!(offsets.len() == 2);
+        assert!(offsets[1] != 0);
+
+        let r = engine.get_valuelog(b"k1");
+        assert!(r.unwrap().unwrap() == b"v1111");
+        let r2 = engine.get_valuelog(b"k2");
+        assert!(r2.unwrap().unwrap() == b"v2222");
+    }
+    
+    #[test]
+    fn test_wotr_read_snapshot() {
+        let path = Builder::new()
+            .prefix("test-wotr-read-snapshot")
+            .tempdir().
+            unwrap();
+                    
+        let w = Arc::new(RocksWOTR::new(path.path().join("wotrlog2.txt").to_str().unwrap()));
+        let opt = RawDBOptions::default();
+        let mut engine = new_engine_opt(
+            path.path().join("db").to_str().unwrap(),
+            RocksDBOptions::from_raw(opt),
+            vec![],
+        ).unwrap();
+
+        assert!(engine.register_valuelog(w.clone(), false).is_ok());
+
+        let mut wb = engine.write_batch();
+        wb.put(b"k1", b"v1111");
+        wb.put(b"k2", b"v2222");
+        // assert wb length is 2?
+        let offsets = wb.write_valuelog(&WriteOptions::new()).unwrap();
+        assert!(offsets.len() == 2);
+        assert!(offsets[1] != 0);
+
+        let snapshot = engine.snapshot();
+
+        let r = snapshot.get_valuelog(b"k1");
+        assert!(r.unwrap().unwrap() == b"v1111");
+        let r2 = snapshot.get_valuelog(b"k2");
+        assert!(r2.unwrap().unwrap() == b"v2222");
+    }
+
+    #[test]
+    fn test_wotr_write_delete() {
+        let path = Builder::new()
+            .prefix("test-wotr-write")
+            .tempdir().
+            unwrap();
+                    
+        let w = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+        let opt = RawDBOptions::default();
+        let mut engine = new_engine_opt(
+            path.path().join("db").to_str().unwrap(),
+            RocksDBOptions::from_raw(opt),
+            vec![],
+        ).unwrap();
+
+        assert!(engine.register_valuelog(w.clone(), false).is_ok());
+
+        let mut wb = engine.write_batch();
+        wb.put(b"k1", b"v1111");
+        wb.put(b"k2", b"v2222");
+        // assert wb length is 2?
+        let offsets = wb.write_valuelog(&WriteOptions::new()).unwrap();
+        assert!(offsets.len() == 2);
+        assert!(offsets[1] != 0);
+
+        let r = engine.get_valuelog(b"k1");
+        assert!(r.unwrap().unwrap() == b"v1111");
+        let r2 = engine.get_valuelog(b"k2");
+        assert!(r2.unwrap().unwrap() == b"v2222");
+
+        let mut wb2 = engine.write_batch();
+        wb2.delete(b"k1");
+        let offsets = wb2.write_valuelog(&WriteOptions::new()).unwrap();
+        assert_eq!(offsets.len(), 0);
+
+        assert!(engine.get_valuelog(b"k1").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_wotr_multi_batch() {
+        let path = Builder::new()
+            .prefix("test-wotr-multi-batch")
+            .tempdir()
+            .unwrap();
+    
+        let w = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+        let opt = RawDBOptions::default();
+        opt.enable_multi_batch_write(true);
+        opt.enable_unordered_write(false);
+        opt.enable_pipelined_write(true);
+    
+        let mut engine = new_engine_opt(
+            path.path().join("db").to_str().unwrap(),
+            RocksDBOptions::from_raw(opt),
+            vec![],
+        ).unwrap();
+
+        assert!(engine.register_valuelog(w.clone(), false).is_ok());
+        assert!(engine.support_write_batch_vec());
+        
+        let mut wb = RocksWriteBatchVec::with_capacity(&engine, 1024);
+        let numrecords = WRITE_BATCH_MAX_BATCH * WRITE_BATCH_LIMIT;
+        for _i in 0..numrecords {
+            wb.put(b"aaa", b"bbb").unwrap();
+        }
+        assert!(wb.get_index() > 1);
+        let offsets = wb.write_valuelog(&WriteOptions::new()).unwrap();
+        assert!(offsets.len() == numrecords);
+
+        let r = engine.get_valuelog(b"aaa");
+        assert!(r.unwrap().unwrap() == b"bbb");
+    }
+
+    fn engine_maker(path: &tempfile::TempDir, w: Arc<RocksWOTR>) -> (RocksEngine, RocksEngine) {
+        let path = Builder::new()
+            .prefix("test-wotr-write")
+            .tempdir().
+            unwrap();
+
+        let opt1 = RawDBOptions::default();
+        let opt2 = RawDBOptions::default();
+        let mut engine1 = new_engine_opt(
+            path.path().join("db").to_str().unwrap(),
+            RocksDBOptions::from_raw(opt1),
+            vec![],
+        ).unwrap();
+        let mut engine2 = new_engine_opt(
+            path.path().join("db2").to_str().unwrap(),
+            RocksDBOptions::from_raw(opt2),
+            vec![],
+        ).unwrap();
+
+        assert!(engine1.register_valuelog(w.clone(), false).is_ok());
+        assert!(engine2.register_valuelog(w.clone(), false).is_ok());
+
+        (engine1, engine2)
+    }
+
+    #[test]
+    fn test_wotr_two_dbs() {
+        let path = Builder::new()
+            .prefix("test-wotr-write")
+            .tempdir().
+            unwrap();
+        
+        let w = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+
+        let (engine1, engine2) = engine_maker(&path, w.clone());
+
+        let mut wb1 = engine1.write_batch();
+        wb1.put(b"wb1k1", b"wb1v1111").unwrap();
+        wb1.put(b"wb1k2", b"wb1v2222").unwrap();
+        let mut wb2 = engine2.write_batch();
+        wb2.put(b"wb2k1", b"wb2v1111").unwrap();
+        wb2.put(b"wb2k2", b"wb2v2222").unwrap();
+
+        let offsets = wb1.write_valuelog(&WriteOptions::new()).unwrap();
+        let offsets = wb2.write_valuelog(&WriteOptions::new()).unwrap();
+        assert!(offsets.len() == 2);
+        assert!(offsets[1] != 0);
+
+        let r = engine1.get_valuelog(b"wb1k1");
+        assert!(r.unwrap().unwrap() == b"wb1v1111");
+        let r2 = engine2.get_valuelog(b"wb2k1");
+        assert!(r2.unwrap().unwrap() == b"wb2v1111");
+    }
+    
+    #[test]
+    fn test_wotr_two_dbs_apply() {
+        let path = Builder::new()
+            .prefix("test-wotr-write")
+            .tempdir().
+            unwrap();
+        
+        let w = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+
+        let (engine1, engine2) = engine_maker(&path, w.clone());
+
+        let mut wb1 = engine1.write_batch();
+        wb1.put(b"wb1k1", b"wb1v1111").unwrap();
+        wb1.put(b"wb1k2", b"wb1v2222").unwrap();
+
+        let offsets = wb1.write_valuelog(&WriteOptions::new()).unwrap();
+        assert!(offsets.len() == 2);
+        let mut wb2 = engine2.write_batch();
+        wb2.put(b"wb1k1", &format!("{}", offsets[0]).into_bytes()).unwrap();
+        wb2.put(b"wb1k2", &format!("{}", offsets[1]).into_bytes()).unwrap();
+
+        wb2.write_opt(&WriteOptions::new()).unwrap();
+
+        let r = engine1.get_valuelog(b"wb1k1");
+        assert!(r.unwrap().unwrap() == b"wb1v1111");
+        let r2 = engine2.get_valuelog(b"wb1k2");
+        assert!(r2.unwrap().unwrap() == b"wb1v2222");
+    }
+    
+
 }

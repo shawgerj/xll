@@ -8,7 +8,7 @@ use std::sync::Arc;
 use encryption::{DataKeyManager, DecrypterReader, EncrypterWriter};
 use engine_traits::{
     CacheStats, RaftEngine, RaftEngineReadOnly, RaftLogBatch as RaftLogBatchTrait, RaftLogGCTask,
-    Result,
+    Result, DBVector
 };
 use file_system::{IOOp, IORateLimiter, IOType};
 use kvproto::raft_serverpb::RaftLocalState;
@@ -230,6 +230,11 @@ impl RaftEngineReadOnly for RaftLogEngine {
             .map_err(transfer_error)
     }
 
+    fn get_entry_location(&self, key: &[u8]) -> Option<u64> {
+        panic!()
+    }
+
+
     fn fetch_entries_to(
         &self,
         raft_group_id: u64,
@@ -264,18 +269,39 @@ impl RaftEngine for RaftLogEngine {
         self.0.sync().map_err(transfer_error)
     }
 
-    fn consume(&self, batch: &mut Self::LogBatch, sync: bool) -> Result<usize> {
-        self.0.write(&mut batch.0, sync).map_err(transfer_error)
+    fn get_keys<'a>(&self, _: &'a Self::LogBatch) -> Option<Vec<&'a [u8]>> {
+        panic!()
+    }
+
+    fn consume(&self, _: &mut Self::LogBatch, _: bool
+    ) -> Result<(usize, Vec<usize>)> {
+        //        self.0.write(&mut batch.0, sync).map_err(transfer_error)
+        panic!()
+    }
+    fn consume_to_lsm(&self, _: &Self::LogBatch, _: bool
+    ) -> Result<usize> {
+        panic!()
     }
 
     fn consume_and_shrink(
         &self,
-        batch: &mut Self::LogBatch,
-        sync: bool,
+        _: &mut Self::LogBatch,
+        _: bool,
         _: usize,
         _: usize,
-    ) -> Result<usize> {
-        self.0.write(&mut batch.0, sync).map_err(transfer_error)
+    ) -> Result<(usize, Vec<usize>)> {
+        //        self.0.write(&mut batch.0, sync).map_err(transfer_error)
+        panic!()
+    }
+
+    fn shrink(
+        &self,
+        _: &mut Self::LogBatch,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> Result<()> {
+        panic!()
     }
 
     fn clean(
@@ -289,13 +315,15 @@ impl RaftEngine for RaftLogEngine {
         Ok(())
     }
 
-    fn append(&self, raft_group_id: u64, entries: Vec<Entry>) -> Result<usize> {
-        let mut batch = Self::LogBatch::default();
-        batch
-            .0
-            .add_entries::<MessageExtTyped>(raft_group_id, &entries)
-            .map_err(transfer_error)?;
-        self.0.write(&mut batch.0, false).map_err(transfer_error)
+    fn append(&self, _raft_group_id: u64, _entries: Vec<Entry>)
+              -> Result<(usize, Vec<usize>)> {
+        // let mut batch = Self::LogBatch::default();
+        // batch
+        //     .0
+        //     .add_entries::<MessageExtTyped>(raft_group_id, &entries)
+        //     .map_err(transfer_error)?;
+        // self.0.write(&mut batch.0, false).map_err(transfer_error)
+        panic!()
     }
 
     fn put_raft_state(&self, raft_group_id: u64, state: &RaftLocalState) -> Result<()> {

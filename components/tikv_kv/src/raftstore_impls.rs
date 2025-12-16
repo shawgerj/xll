@@ -7,6 +7,7 @@ use crate::{
     self as kv, Error, Error as KvError, ErrorInner, Iterator as EngineIterator,
     Snapshot as EngineSnapshot, SnapshotExt,
 };
+
 use engine_traits::CfName;
 use engine_traits::{IterOptions, Peekable, ReadOptions, Snapshot};
 use kvproto::kvrpcpb::ExtraOp as TxnExtraOp;
@@ -68,6 +69,14 @@ impl<S: Snapshot> EngineSnapshot for RegionSnapshot<S> {
             "injected error for get_cf"
         )));
         let v = box_try!(self.get_value_cf(cf, key.as_encoded()));
+        Ok(v.map(|v| v.to_vec()))
+    }
+
+    fn get_cf_wotr(&self, cf: CfName, key: &Key) -> kv::Result<Option<Value>> {
+        fail_point!("raftkv_snapshot_get_cf_wotr", |_| Err(box_err!(
+            "injected error for get_cf_wotr"
+        )));
+        let v = box_try!(self.get_value_cf_valuelog(cf, key.as_encoded()));
         Ok(v.map(|v| v.to_vec()))
     }
 

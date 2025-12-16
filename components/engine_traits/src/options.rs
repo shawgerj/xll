@@ -33,6 +33,7 @@ impl Default for ReadOptions {
 pub struct WriteOptions {
     sync: bool,
     no_slowdown: bool,
+    disable_wal: bool,
 }
 
 impl WriteOptions {
@@ -40,6 +41,7 @@ impl WriteOptions {
         WriteOptions {
             sync: false,
             no_slowdown: false,
+            disable_wal: false,
         }
     }
 
@@ -49,6 +51,14 @@ impl WriteOptions {
 
     pub fn sync(&self) -> bool {
         self.sync
+    }
+
+    pub fn set_disable_wal(&mut self, disable_wal: bool) {
+        self.disable_wal = disable_wal;
+    }
+
+    pub fn disable_wal(&self) -> bool {
+        self.disable_wal
     }
 
     pub fn set_no_slowdown(&mut self, no_slowdown: bool) {
@@ -65,6 +75,7 @@ impl Default for WriteOptions {
         WriteOptions {
             sync: false,
             no_slowdown: false,
+            disable_wal: false,
         }
     }
 }
@@ -93,6 +104,7 @@ pub struct IterOptions {
     // never fail a request as incomplete, even on skipping too many keys.
     // It's used to avoid encountering too many tombstones when seeking.
     max_skippable_internal_keys: u64,
+    use_wotr: bool,
 }
 
 impl IterOptions {
@@ -100,6 +112,7 @@ impl IterOptions {
         lower_bound: Option<KeyBuilder>,
         upper_bound: Option<KeyBuilder>,
         fill_cache: bool,
+	use_wotr: bool,
     ) -> IterOptions {
         IterOptions {
             lower_bound,
@@ -111,6 +124,7 @@ impl IterOptions {
             key_only: false,
             seek_mode: SeekMode::TotalOrder,
             max_skippable_internal_keys: 0,
+	    use_wotr,
         }
     }
 
@@ -137,6 +151,16 @@ impl IterOptions {
     #[inline]
     pub fn set_fill_cache(&mut self, v: bool) {
         self.fill_cache = v;
+    }
+
+    #[inline]
+    pub fn use_wotr(&self) -> bool {
+        self.use_wotr
+    }
+
+    #[inline]
+    pub fn set_use_wotr(&mut self, v: bool) {
+        self.use_wotr = v;
     }
 
     #[inline]
@@ -259,6 +283,7 @@ impl Default for IterOptions {
             key_only: false,
             seek_mode: SeekMode::TotalOrder,
             max_skippable_internal_keys: 0,
+	    use_wotr: false,
         }
     }
 }

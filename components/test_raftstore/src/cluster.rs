@@ -218,6 +218,7 @@ impl<T: Simulator> Cluster<T> {
     fn create_engine(&mut self, router: Option<RaftRouter<RocksEngine, RocksEngine>>) {
         let (engines, key_manager, dir) =
             create_test_engine(router, self.io_rate_limiter.clone(), &self.cfg);
+
         self.dbs.push(engines);
         self.key_managers.push(key_manager);
         self.paths.push(dir);
@@ -1125,7 +1126,7 @@ impl<T: Simulator> Cluster<T> {
         let key = keys::raft_state_key(region_id);
         self.get_raft_engine(store_id)
             .c()
-            .get_msg::<raft_serverpb::RaftLocalState>(&key)
+            .get_msg_valuelog::<raft_serverpb::RaftLocalState>(&key)
             .unwrap()
             .unwrap()
     }

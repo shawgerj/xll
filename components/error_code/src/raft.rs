@@ -30,7 +30,7 @@ impl ErrorCodeExt for Error {
             Error::CodecError(_) => CODEC_ERROR,
             Error::Exists { .. } => EXISTS,
             Error::NotExists { .. } => NOT_EXISTS,
-            Error::ConfChangeError(_) => CONF_CHANGE_ERROR,
+            Error::ConfChangeError { .. } => CONF_CHANGE_ERROR,
             Error::RequestSnapshotDropped => unreachable!(),
         }
     }

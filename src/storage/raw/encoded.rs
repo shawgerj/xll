@@ -67,7 +67,7 @@ impl<S: Snapshot, API: APIVersion> RawEncodeSnapshot<S, API> {
 
 impl<S: Snapshot, API: APIVersion> Snapshot for RawEncodeSnapshot<S, API> {
     type Iter = RawEncodeIterator<S::Iter, API>;
-    type Ext<'a> = S::Ext<'a>;
+    type Ext<'a> = S::Ext<'a> where S: 'a;
 
     fn get(&self, key: &Key) -> Result<Option<Value>> {
         self.map_value(self.snap.get(key))
@@ -79,6 +79,10 @@ impl<S: Snapshot, API: APIVersion> Snapshot for RawEncodeSnapshot<S, API> {
 
     fn get_cf_opt(&self, opts: ReadOptions, cf: CfName, key: &Key) -> Result<Option<Value>> {
         self.map_value(self.snap.get_cf_opt(opts, cf, key))
+    }
+
+    fn get_cf_wotr(&self, cf: CfName, key: &Key) -> Result<Option<Value>> {
+        self.map_value(self.snap.get_cf_wotr(cf, key))
     }
 
     fn iter(&self, iter_opt: IterOptions) -> Result<Self::Iter> {

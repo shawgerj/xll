@@ -13,9 +13,9 @@ use encryption_export::{
 use engine_rocks::config::BlobRunMode;
 use engine_rocks::raw::DB;
 use engine_rocks::{
-    get_env, CompactionListener, Compat, RocksCompactionJobInfo, RocksEngine, RocksSnapshot,
+    get_env, CompactionListener, Compat, RocksCompactionJobInfo, RocksEngine, RocksSnapshot, RocksWOTR
 };
-use engine_traits::{Engines, Iterable, Peekable, ALL_CFS, CF_DEFAULT, CF_RAFT};
+use engine_traits::{Engines, Iterable, Peekable, ALL_CFS, CF_DEFAULT, CF_RAFT, WOTR, WOTRExt};
 use file_system::IORateLimiter;
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, Environment};
@@ -32,7 +32,7 @@ use kvproto::raft_cmdpb::{
 };
 use kvproto::raft_serverpb::{PeerState, RaftLocalState, RegionLocalState};
 use kvproto::tikvpb::TikvClient;
-use raft::eraftpb::ConfChangeType;
+use raft::eraftpb::{ConfChangeType, Entry};
 use raftstore::store::fsm::RaftRouter;
 use raftstore::store::*;
 use raftstore::Result;
@@ -50,9 +50,35 @@ use pd_client::PdClient;
 
 pub use raftstore::store::util::{find_peer, new_learner_peer, new_peer};
 
+pub fn get_value_from_entry<'a>(engine: &'a Arc<DB>,
+                        cf: &'a str,
+                        key: &'a [u8]
+) -> Option<Vec<u8>> {
+    let res = engine.c().get_msg_cf_valuelog(cf, &keys::data_key(key)).unwrap();
+    let entry: Entry = match res {
+        None => return None,
+        Some(entry) => entry,
+    };
+
+    let index = entry.get_index();
+    let data = entry.get_data();
+    
+    let cmd: RaftCmdRequest = util::parse_data_at(data, index, "tag");
+    
+    Some(cmd.get_requests().iter()
+         .filter(|r| r.get_cmd_type() == CmdType::Put)
+         .filter(|q| q.get_put().get_key() == key)
+         .map(|s| s.get_put().get_value())
+         .collect::<Vec<&[u8]>>()
+         .last().unwrap().to_vec())
+
+}   
+
 pub fn must_get(engine: &Arc<DB>, cf: &str, key: &[u8], value: Option<&[u8]>) {
+    dbg!(&key);
+    
     for _ in 1..300 {
-        let res = engine.c().get_value_cf(cf, &keys::data_key(key)).unwrap();
+        let res = engine.c().get_valuelog_cf(cf, &keys::data_key(key)).unwrap();
         if let (Some(value), Some(res)) = (value, res.as_ref()) {
             assert_eq!(value, &res[..]);
             return;
@@ -63,7 +89,8 @@ pub fn must_get(engine: &Arc<DB>, cf: &str, key: &[u8], value: Option<&[u8]>) {
         thread::sleep(Duration::from_millis(20));
     }
     debug!("last try to get {}", log_wrappers::hex_encode_upper(key));
-    let res = engine.c().get_value_cf(cf, &keys::data_key(key)).unwrap();
+    let res = engine.c().get_valuelog_cf(cf, &keys::data_key(key)).unwrap();
+//    let res = get_value_from_entry(engine, cf, key);
     if value.is_none() && res.is_none()
         || value.is_some() && res.is_some() && value.unwrap() == &*res.unwrap()
     {
@@ -119,7 +146,7 @@ pub fn must_region_cleared(engine: &Engines<RocksEngine, RocksEngine>, region: &
         })
         .unwrap();
     let state_key = keys::raft_state_key(id);
-    let state: Option<RaftLocalState> = engine.raft.get_msg(&state_key).unwrap();
+    let state: Option<RaftLocalState> = engine.raft.get_msg_valuelog(&state_key).unwrap();
     assert!(
         state.is_none(),
         "[region {}] raft state key should be removed: {:?}",
@@ -679,7 +706,13 @@ pub fn create_test_engine(
     let shared_block_cache = cache.is_some();
     engine.set_shared_block_cache(shared_block_cache);
     raft_engine.set_shared_block_cache(shared_block_cache);
+
+    let wotr = Arc::new(RocksWOTR::new(dir.path().join("wotrlog.txt").to_str().unwrap()));
+    assert!(engine.register_valuelog(wotr.clone(), false).is_ok());
+    assert!(raft_engine.register_valuelog(wotr.clone(), true).is_ok());
+
     let engines = Engines::new(engine, raft_engine);
+    
     (engines, key_manager, dir)
 }
 

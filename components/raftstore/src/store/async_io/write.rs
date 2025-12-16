@@ -8,7 +8,7 @@
 //! raft db and then invoking callback or sending msgs if any.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::store::config::Config;
@@ -20,6 +20,7 @@ use crate::store::util::LatencyInspector;
 use crate::store::PeerMsg;
 use crate::Result;
 
+use std::collections::VecDeque;
 use collections::HashMap;
 use crossbeam::channel::{bounded, Receiver, Sender, TryRecvError};
 use engine_traits::{
@@ -197,7 +198,9 @@ where
     EK: KvEngine,
     ER: RaftEngine,
 {
-    fn new(kv_wb: EK::WriteBatch, raft_wb: ER::LogBatch) -> Self {
+    fn new(kv_wb: EK::WriteBatch,
+           raft_wb: ER::LogBatch,
+    ) -> Self {
         Self {
             kv_wb,
             raft_wb,
@@ -338,6 +341,8 @@ where
     trans: T,
     batch: WriteTaskBatch<EK, ER>,
     cfg_tracker: Tracker<Config>,
+    data_locations: Arc<Mutex<HashMap<Vec<u8>, usize>>>,
+    written_keys: Arc<Mutex<VecDeque<Vec<u8>>>>,
     raft_write_size_limit: usize,
     metrics: StoreWriteMetrics,
     message_metrics: RaftSendMessageMetrics,
@@ -360,6 +365,8 @@ where
         notifier: N,
         trans: T,
         cfg: &Arc<VersionTrack<Config>>,
+        locs_hm: Arc<Mutex<HashMap<Vec<u8>, usize>>>,
+        key_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
     ) -> Self {
         let batch = WriteTaskBatch::new(
             engines.kv.write_batch_with_cap(KV_WB_DEFAULT_SIZE),
@@ -369,6 +376,8 @@ where
             .kv
             .get_perf_context(cfg.value().perf_level, PerfContextKind::RaftstoreStore);
         let cfg_tracker = cfg.clone().tracker(tag.clone());
+        let data_locations = locs_hm.clone();
+//        let keys = key_queue.clone();
         Self {
             store_id,
             tag,
@@ -378,6 +387,8 @@ where
             trans,
             batch,
             cfg_tracker,
+            data_locations,
+            written_keys: key_queue,
             raft_write_size_limit: cfg.value().raft_write_size_limit.0 as usize,
             metrics: StoreWriteMetrics::new(cfg.value().waterfall_metrics),
             message_metrics: Default::default(),
@@ -473,6 +484,17 @@ where
         let timer = Instant::now();
 
         self.batch.before_write_to_db(&self.metrics);
+        
+        //let mut key_queue = self.written_keys.lock().unwrap();
+        let keys: Vec<Vec<u8>> = self.engines.raft.get_keys(&self.batch.raft_wb)
+	    .unwrap()
+	    .into_iter()
+	    .map(|slice| slice.to_vec())
+	    .collect();
+	//info!("length of keys in write batch: {}", keys.len());
+        //for k in keys {
+        //    key_queue.push_back(k.to_vec());
+        //}
 
         fail_point!("raft_before_save");
 
@@ -503,22 +525,20 @@ where
 
         fail_point!("raft_between_save");
 
-        let mut write_raft_time = 0f64;
+
+        let now = Instant::now();
+        self.perf_context.start_observe();
         if !self.batch.raft_wb.is_empty() {
             let raft_before_save_on_store_1 = || {
                 fail_point!("raft_before_save_on_store_1", self.store_id == 1, |_| {});
             };
             raft_before_save_on_store_1();
 
-            let now = Instant::now();
-            self.perf_context.start_observe();
-            self.engines
+            let (size, offsets) = self.engines
                 .raft
-                .consume_and_shrink(
+                .consume(
                     &mut self.batch.raft_wb,
                     true,
-                    RAFT_WB_SHRINK_SIZE,
-                    RAFT_WB_DEFAULT_SIZE,
                 )
                 .unwrap_or_else(|e| {
                     panic!(
@@ -526,11 +546,34 @@ where
                         self.store_id, self.tag, e
                     );
                 });
-            self.perf_context.report_metrics();
-            write_raft_time = duration_to_sec(now.saturating_elapsed());
-            STORE_WRITE_RAFTDB_DURATION_HISTOGRAM.observe(write_raft_time);
+
+            // pair offsets to keys we have inserted and add to hashmap
+            let mut locs = self.data_locations.lock().unwrap();
+            for (o, k) in offsets.iter().zip(keys.iter()) {
+//	        info!("inserting k: {:?} => o: {}", k, *o);
+	        locs.insert(k.to_vec(), *o);
+                //let key = key_queue.pop_front();
+                //match key {
+                //    Some(k) => { locs.insert(k.to_vec(), o); },
+                //    None => {
+                //        panic!("tried to match an offset but missing key");
+                //    }
+                //};
+            }
+
+            // shrink (split up operation from original)
+            self.engines.raft.shrink(
+                &mut self.batch.raft_wb,
+                size,
+                RAFT_WB_SHRINK_SIZE,
+                RAFT_WB_DEFAULT_SIZE,
+            ).unwrap();
         }
 
+        self.perf_context.report_metrics();
+        let write_raft_time = duration_to_sec(now.saturating_elapsed());
+        STORE_WRITE_RAFTDB_DURATION_HISTOGRAM.observe(write_raft_time);
+            
         fail_point!("raft_after_save");
 
         self.batch.after_write_to_raft_db(&self.metrics);
@@ -670,6 +713,8 @@ where
         notifier: &N,
         trans: &T,
         cfg: &Arc<VersionTrack<Config>>,
+        data_locations: Arc<Mutex<HashMap<Vec<u8>, usize>>>,
+        key_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
     ) -> Result<()> {
         let pool_size = cfg.value().store_io_pool_size;
         for i in 0..pool_size {
@@ -683,6 +728,8 @@ where
                 notifier.clone(),
                 trans.clone(),
                 cfg,
+                data_locations.clone(),
+                key_queue.clone(),
             );
             info!("starting store writer {}", i);
             let t = thread::Builder::new().name(thd_name!(tag)).spawn(move || {
@@ -724,12 +771,13 @@ where
             panic!("test failed to write to kv engine: {:?}", e);
         });
     }
+
     if !batch.raft_wb.is_empty() {
-        engines
+        let (_size, _offsets) = engines
             .raft
             .consume(&mut batch.raft_wb, true)
             .unwrap_or_else(|e| {
-                panic!("test failed to write to raft engine: {:?}", e);
+                panic!("test failed to write to raft engine valuelog: {:?}", e);
             });
     }
 }

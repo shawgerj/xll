@@ -91,12 +91,21 @@ pub trait WriteBatch<E: WriteBatchExt + Sized>: Mutable {
         self.write_opt(&WriteOptions::default())
     }
 
+    /// Write data to value log using WOTR
+    fn write_valuelog(&self, opts: &WriteOptions) -> Result<Vec<usize>>;
+
     /// The data size of a write batch
     ///
     /// This is necessarily engine-dependent. In RocksDB though it appears to
     /// represent the byte length of all write commands in the batch, as
     /// serialized in memory, prior to being written to disk.
     fn data_size(&self) -> usize;
+
+    fn ghost_size(&self) -> usize;
+
+    fn add_to_ghost_size(&mut self, n: usize);
+
+    fn zero_ghost_size(&mut self);
 
     /// The number of commands in this batch
     fn count(&self) -> usize;

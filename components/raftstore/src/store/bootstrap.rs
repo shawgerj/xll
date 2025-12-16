@@ -31,7 +31,7 @@ fn is_range_empty(
     end_key: &[u8],
 ) -> Result<bool> {
     let mut count: u32 = 0;
-    engine.scan_cf(cf, start_key, end_key, false, |_, _| {
+    engine.scan_cf(cf, start_key, end_key, false, false, |_, _| {
         count += 1;
         Ok(false)
     })?;
@@ -122,27 +122,33 @@ pub fn clear_prepare_bootstrap_key(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use tempfile::Builder;
 
     use super::*;
     use engine_traits::Engines;
-    use engine_traits::{Peekable, CF_DEFAULT};
+    use engine_traits::{Peekable, CF_DEFAULT, WOTR, WOTRExt};
+    use engine_rocks::RocksWOTR;
 
     #[test]
     fn test_bootstrap() {
         let path = Builder::new().prefix("var").tempdir().unwrap();
-        let raft_path = path.path().join("raft");
+//        let raft_path = path.path().join("raft");
         let kv_engine = engine_test::kv::new_engine(
-            path.path().to_str().unwrap(),
+            path.path(),
             None,
             &[CF_DEFAULT, CF_RAFT],
             None,
         )
         .unwrap();
         let raft_engine =
-            engine_test::raft::new_engine(raft_path.to_str().unwrap(), None, CF_DEFAULT, None)
+            engine_test::raft::new_engine(path.path(), None, CF_DEFAULT, None)
                 .unwrap();
-        let engines = Engines::new(kv_engine.clone(), raft_engine.clone());
+        let mut engines = Engines::new(kv_engine.clone(), raft_engine.clone());
+        let w = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+        assert!(engines.kv.register_valuelog(w.clone(), false).is_ok());
+        assert!(engines.raft.register_valuelog(w.clone(), false).is_ok());
+
         let region = initial_region(1, 1, 1);
 
         assert!(bootstrap_store(&engines, 1, 1).is_ok());

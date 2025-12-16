@@ -119,13 +119,13 @@ where
 
     // scan scans database using an iterator in range [start_key, end_key), calls function f for
     // each iteration, if f returns false, terminates this scan.
-    pub fn scan<F>(&self, start_key: &[u8], end_key: &[u8], fill_cache: bool, f: F) -> Result<()>
+    pub fn scan<F>(&self, start_key: &[u8], end_key: &[u8], fill_cache: bool, use_wotr: bool, f: F) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,
     {
         let start = KeyBuilder::from_slice(start_key, DATA_PREFIX_KEY.len(), 0);
         let end = KeyBuilder::from_slice(end_key, DATA_PREFIX_KEY.len(), 0);
-        let iter_opt = IterOptions::new(Some(start), Some(end), fill_cache);
+        let iter_opt = IterOptions::new(Some(start), Some(end), fill_cache, use_wotr);
         self.scan_impl(self.iter(iter_opt), start_key, f)
     }
 
@@ -136,6 +136,7 @@ where
         start_key: &[u8],
         end_key: &[u8],
         fill_cache: bool,
+	use_wotr: bool,
         f: F,
     ) -> Result<()>
     where
@@ -143,7 +144,7 @@ where
     {
         let start = KeyBuilder::from_slice(start_key, DATA_PREFIX_KEY.len(), 0);
         let end = KeyBuilder::from_slice(end_key, DATA_PREFIX_KEY.len(), 0);
-        let iter_opt = IterOptions::new(Some(start), Some(end), fill_cache);
+        let iter_opt = IterOptions::new(Some(start), Some(end), fill_cache, use_wotr);
         self.scan_impl(self.iter_cf(cf, iter_opt)?, start_key, f)
     }
 
@@ -227,6 +228,43 @@ where
             .get_value_cf_opt(opts, cf, &data_key)
             .map_err(|e| self.handle_get_value_error(e, cf, key))
     }
+
+    fn get_valuelog_opt(&self,
+                    readopts: &ReadOptions,
+                    key: &[u8],
+    ) -> EngineResult<Option<Self::DBVector>> {
+        check_key_in_range(
+            key,
+            self.region.get_id(),
+            self.region.get_start_key(),
+            self.region.get_end_key(),
+        )
+            .map_err(|e| EngineError::Other(box_err!(e)))?;
+        let data_key = keys::data_key(key);
+        self.snap
+            .get_valuelog_opt(readopts, &data_key)
+            .map_err(|e| self.handle_get_value_error(e, "", key))
+    }
+
+    fn get_value_cf_valuelog_opt(
+        &self,
+        opts: &ReadOptions,
+        cf: &str,
+        key: &[u8],
+    ) -> EngineResult<Option<Self::DBVector>> {
+        check_key_in_range(
+            key,
+            self.region.get_id(),
+            self.region.get_start_key(),
+            self.region.get_end_key(),
+        )
+        .map_err(|e| EngineError::Other(box_err!(e)))?;
+        let data_key = keys::data_key(key);
+        self.snap
+            .get_value_cf_valuelog_opt(opts, cf, &data_key)
+            .map_err(|e| self.handle_get_value_error(e, "", key))
+    }
+
 }
 
 impl<S> RegionSnapshot<S>
@@ -395,7 +433,8 @@ mod tests {
 
     use engine_test::kv::KvTestSnapshot;
     use engine_test::new_temp_engine;
-    use engine_traits::{Engines, KvEngine, Peekable, RaftEngine, SyncMutable};
+    use engine_traits::{Engines, KvEngine, Peekable, RaftEngine, SyncMutable, WOTR};
+    use engine_rocks::RocksWOTR;
     use keys::data_key;
     use kvproto::metapb::{Peer, Region};
     use tempfile::Builder;
@@ -493,7 +532,9 @@ mod tests {
     #[test]
     fn test_peekable() {
         let path = Builder::new().prefix("test-raftstore").tempdir().unwrap();
-        let engines = new_temp_engine(&path);
+        let wotr = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+
+        let engines = new_temp_engine(&path, wotr.clone());
         let mut r = Region::default();
         r.set_id(10);
         r.set_start_key(b"key0".to_vec());
@@ -518,7 +559,9 @@ mod tests {
     #[test]
     fn test_seek_and_seek_prev() {
         let path = Builder::new().prefix("test-raftstore").tempdir().unwrap();
-        let engines = new_temp_engine(&path);
+        let wotr = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+
+        let engines = new_temp_engine(&path, wotr.clone());
         let (store, _) = load_default_dataset(engines);
         let snap = RegionSnapshot::<KvTestSnapshot>::new(&store);
 
@@ -606,7 +649,9 @@ mod tests {
         check_seek_result(&snap, Some(b"a7"), Some(b"a2"), &seek_table);
 
         let path = Builder::new().prefix("test-raftstore").tempdir().unwrap();
-        let engines = new_temp_engine(&path);
+        let wotr = Arc::new(RocksWOTR::new(path.path().join("wotrlog2.txt").to_str().unwrap()));
+
+        let engines = new_temp_engine(&path, wotr.clone());
         let (store, _) = load_multiple_levels_dataset(engines);
         let snap = RegionSnapshot::<KvTestSnapshot>::new(&store);
 
@@ -633,7 +678,9 @@ mod tests {
     #[test]
     fn test_iterate() {
         let path = Builder::new().prefix("test-raftstore").tempdir().unwrap();
-        let engines = new_temp_engine(&path);
+        let wotr = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+
+        let engines = new_temp_engine(&path, wotr.clone());
         let (store, base_data) = load_default_dataset(engines.clone());
 
         let snap = RegionSnapshot::<KvTestSnapshot>::new(&store);
@@ -717,7 +764,9 @@ mod tests {
     #[test]
     fn test_reverse_iterate_with_lower_bound() {
         let path = Builder::new().prefix("test-raftstore").tempdir().unwrap();
-        let engines = new_temp_engine(&path);
+        let wotr = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+
+        let engines = new_temp_engine(&path, wotr.clone());
         let (store, test_data) = load_default_dataset(engines);
 
         let snap = RegionSnapshot::<KvTestSnapshot>::new(&store);

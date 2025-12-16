@@ -30,7 +30,7 @@ mod compact;
 pub use crate::compact::*;
 mod db_options;
 pub use crate::db_options::*;
-mod db_vector;
+pub mod db_vector;
 pub use crate::db_vector::*;
 mod engine;
 pub use crate::engine::*;
@@ -58,6 +58,8 @@ pub mod perf_context;
 pub use crate::perf_context::*;
 mod perf_context_impl;
 mod perf_context_metrics;
+mod wotr;
+pub use crate::wotr::*;
 
 mod engine_iterator;
 pub use crate::engine_iterator::*;

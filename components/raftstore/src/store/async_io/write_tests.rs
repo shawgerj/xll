@@ -7,10 +7,10 @@ use crate::Result;
 
 use collections::HashSet;
 use crossbeam::channel::unbounded;
-use engine_rocks::RocksWriteBatch;
+use engine_rocks::{RocksWriteBatch, RocksWOTR};
 use engine_test::kv::KvTestEngine;
 use engine_test::new_temp_engine;
-use engine_traits::{Mutable, Peekable, WriteBatchExt};
+use engine_traits::{Mutable, Peekable, WriteBatchExt, WOTR, WOTRExt};
 use kvproto::raft_serverpb::RaftMessage;
 use tempfile::Builder;
 
@@ -24,17 +24,17 @@ fn must_have_entries_and_state(
     for (region_id, entries, state) in entries_state {
         for e in entries {
             let key = keys::raft_log_key(region_id, e.get_index());
-            let val = snapshot.get_msg::<Entry>(&key).unwrap().unwrap();
+            let val = snapshot.get_msg_valuelog::<Entry>(&key).unwrap().unwrap();
             assert_eq!(val, e);
         }
         let val = snapshot
-            .get_msg::<RaftLocalState>(&keys::raft_state_key(region_id))
+            .get_msg_valuelog::<RaftLocalState>(&keys::raft_state_key(region_id))
             .unwrap()
             .unwrap();
         assert_eq!(val, state);
         let key = keys::raft_log_key(region_id, state.get_last_index() + 1);
         // last_index + 1 entry should not exist
-        assert!(snapshot.get_msg::<Entry>(&key).unwrap().is_none());
+        assert!(snapshot.get_msg_valuelog::<Entry>(&key).unwrap().is_none());
     }
 }
 
@@ -175,6 +175,8 @@ impl TestWorker {
         let trans = TestTransport { tx: msg_tx };
         let (notify_tx, notify_rx) = unbounded();
         let notifier = TestNotifier { tx: notify_tx };
+        let locs_hm = Arc::new(Mutex::new(HashMap::default()));
+        let key_queue = Arc::new(Mutex::new(VecDeque::default()));
         Self {
             worker: Worker::new(
                 1,
@@ -184,6 +186,8 @@ impl TestWorker {
                 notifier,
                 trans,
                 &Arc::new(VersionTrack::new(cfg.clone())),
+                locs_hm,
+                key_queue,
             ),
             msg_rx,
             notify_rx,
@@ -204,6 +208,8 @@ impl TestWriters {
         let (notify_tx, notify_rx) = unbounded();
         let notifier = TestNotifier { tx: notify_tx };
         let mut writers = StoreWriters::new();
+        let locs_hm = Arc::new(Mutex::new(HashMap::default()));
+        let key_queue = Arc::new(Mutex::new(VecDeque::default()));
         writers
             .spawn(
                 1,
@@ -211,6 +217,8 @@ impl TestWriters {
                 &notifier,
                 &trans,
                 &Arc::new(VersionTrack::new(cfg.clone())),
+                locs_hm,
+                key_queue,
             )
             .unwrap();
         Self {
@@ -226,9 +234,51 @@ impl TestWriters {
 }
 
 #[test]
+fn test_basic_two_engine() {
+    let path = Builder::new().prefix("test-basic-two-engine").tempdir().unwrap();
+    let w = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+    //    let engines = new_temp_engines_with_valuelog(&path, w.clone());
+    let mut engines = new_temp_engine(&path, w.clone());
+    // assert!(engines.kv.register_valuelog(w.clone()).is_ok());
+    // assert!(engines.raft.register_valuelog(w.clone()).is_ok());
+    
+    let mut kv_wb = engines.kv.write_batch();
+    let mut raft_wb = engines.raft.write_batch();
+
+    kv_wb.put(b"kv1", b"kvval1").unwrap();
+    kv_wb.put(b"kv2", b"kvval2").unwrap();
+    raft_wb.put(b"raft1", b"raftval1").unwrap();
+    raft_wb.put(b"raft2", b"raftval2").unwrap();
+
+    let write_opts = WriteOptions::new();
+    kv_wb.write_opt(&write_opts).unwrap_or_else(|e| {
+        panic!("kv write failed {:?}", e);
+    });
+
+    let (_size, offsets) = engines.raft.consume(&mut raft_wb, true).unwrap_or_else(|e| {
+        panic!("raft write to wotr failed {:?}", e);
+    });
+
+    assert_eq!(offsets.len(), 2);
+                                                                              
+    let snapshot = engines.kv.snapshot();
+    // this works, because kv state was written directly to the LSM tree
+    assert_eq!(snapshot.get_value(b"kv1").unwrap().unwrap(), b"kvval1");
+    assert_eq!(snapshot.get_value(b"kv2").unwrap().unwrap(), b"kvval2");
+
+    let snapshot = engines.raft.snapshot();
+    assert_eq!(snapshot.get_valuelog(b"raft1").unwrap().unwrap(), b"raftval1");
+    assert_eq!(snapshot.get_valuelog(b"raft2").unwrap().unwrap(), b"raftval2");
+    
+}
+#[test]
 fn test_worker() {
     let path = Builder::new().prefix("async-io-worker").tempdir().unwrap();
-    let engines = new_temp_engine(&path);
+    let w = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+    let mut engines = new_temp_engine(&path, w.clone());
+    // assert!(engines.kv.register_valuelog(w.clone()).is_ok());
+    // assert!(engines.raft.register_valuelog(w.clone()).is_ok());
+    
     let mut t = TestWorker::new(&Config::default(), &engines);
 
     let mut task_1 = WriteTask::<KvTestEngine, KvTestEngine>::new(1, 1, 10);
@@ -279,14 +329,15 @@ fn test_worker() {
     t.worker.write_to_db(true);
 
     let snapshot = engines.kv.snapshot();
+    // this works, because kv state was written directly to the LSM tree
     assert_eq!(snapshot.get_value(b"kv_k1").unwrap().unwrap(), b"kv_v1");
     assert_eq!(snapshot.get_value(b"kv_k2").unwrap().unwrap(), b"kv_v2");
     assert_eq!(snapshot.get_value(b"kv_k3").unwrap().unwrap(), b"kv_v3");
 
     let snapshot = engines.raft.snapshot();
-    assert!(snapshot.get_value(b"raft_k1").unwrap().is_none());
-    assert_eq!(snapshot.get_value(b"raft_k2").unwrap().unwrap(), b"raft_v2");
-    assert_eq!(snapshot.get_value(b"raft_k3").unwrap().unwrap(), b"raft_v3");
+    assert!(snapshot.get_valuelog(b"raft_k1").unwrap().is_none());
+    assert_eq!(snapshot.get_valuelog(b"raft_k2").unwrap().unwrap(), b"raft_v2");
+    assert_eq!(snapshot.get_valuelog(b"raft_k3").unwrap().unwrap(), b"raft_v3");
 
     must_have_same_notifies(vec![(1, (1, 11)), (2, (2, 15))], &t.notify_rx);
 
@@ -312,7 +363,12 @@ fn test_worker() {
 #[test]
 fn test_basic_flow() {
     let path = Builder::new().prefix("async-io-basic").tempdir().unwrap();
-    let engines = new_temp_engine(&path);
+
+    let w = Arc::new(RocksWOTR::new(path.path().join("wotrlog.txt").to_str().unwrap()));
+    let mut engines = new_temp_engine(&path, w.clone());
+    // assert!(engines.kv.register_valuelog(w.clone()).is_ok());
+    // assert!(engines.raft.register_valuelog(w.clone()).is_ok());
+
     let mut cfg = Config::default();
     cfg.store_io_pool_size = 2;
     let mut t = TestWriters::new(&cfg, &engines);
@@ -368,9 +424,9 @@ fn test_basic_flow() {
     assert_eq!(snapshot.get_value(b"kv_k3").unwrap().unwrap(), b"kv_v3");
 
     let snapshot = engines.raft.snapshot();
-    assert!(snapshot.get_value(b"raft_k1").unwrap().is_none());
-    assert_eq!(snapshot.get_value(b"raft_k2").unwrap().unwrap(), b"raft_v2");
-    assert_eq!(snapshot.get_value(b"raft_k3").unwrap().unwrap(), b"raft_v3");
+    assert!(snapshot.get_valuelog(b"raft_k1").unwrap().is_none());
+    assert_eq!(snapshot.get_valuelog(b"raft_k2").unwrap().unwrap(), b"raft_v2");
+    assert_eq!(snapshot.get_valuelog(b"raft_k3").unwrap().unwrap(), b"raft_v3");
 
     must_have_entries_and_state(
         &engines.raft,

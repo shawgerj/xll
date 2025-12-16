@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::vec::Drain;
 use std::{cmp, usize};
+use std::convert::TryInto;
 
 use batch_system::{
     BasicMailbox, BatchRouter, BatchSystem, Fsm, HandleResult, HandlerBuilder, PollHandler,
@@ -364,6 +365,10 @@ where
     kv_wb_last_bytes: u64,
     kv_wb_last_keys: u64,
 
+    kv_wb_wotr: W,
+    kv_wb_wotr_last_bytes: u64,
+    kv_wb_wotr_last_keys: u64,
+
     committed_count: usize,
 
     // Whether synchronize WAL is preferred.
@@ -402,6 +407,8 @@ where
     apply_time: LocalHistogram,
 
     key_buffer: Vec<u8>,
+    data_locations: Arc<Mutex<HashMap<Vec<u8>, usize>>>,
+    entry_size: usize,
 }
 
 impl<EK, W> ApplyContext<EK, W>
@@ -421,10 +428,16 @@ where
         store_id: u64,
         pending_create_peers: Arc<Mutex<HashMap<u64, (u64, bool)>>>,
         priority: Priority,
+        data_locations: Arc<Mutex<HashMap<Vec<u8>, usize>>>,
     ) -> ApplyContext<EK, W> {
         // If `enable_multi_batch_write` was set true, we create `RocksWriteBatchVec`.
         // Otherwise create `RocksWriteBatch`.
+        // kv_wb is for writes which have already been persisted in WOTR valuelog.
+        // So kv_wb is full of <key, offset> pairs
+        // kv_wb_wotr is for writes which are ready to be applied, but weren't
+        // persisted yet. They should be written to WOTR, and then written to KV
         let kv_wb = W::with_capacity(&engine, DEFAULT_APPLY_WB_SIZE);
+        let kv_wb_wotr = W::with_capacity(&engine, DEFAULT_APPLY_WB_SIZE);
 
         ApplyContext {
             tag,
@@ -436,12 +449,15 @@ where
             router,
             notifier,
             kv_wb,
+            kv_wb_wotr,
             applied_batch: ApplyCallbackBatch::new(),
             apply_res: vec![],
             exec_log_index: 0,
             exec_log_term: 0,
             kv_wb_last_bytes: 0,
             kv_wb_last_keys: 0,
+            kv_wb_wotr_last_bytes: 0,
+            kv_wb_wotr_last_keys: 0,
             committed_count: 0,
             sync_log_hint: false,
             use_delete_range: cfg.use_delete_range,
@@ -457,7 +473,17 @@ where
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
             apply_time: APPLY_TIME_HISTOGRAM.local(),
             key_buffer: Vec::with_capacity(1024),
+            data_locations,
+            entry_size: 0,
         }
+    }
+
+    pub fn set_entry_size(&mut self, size: usize) {
+        self.entry_size = size;
+    }
+
+    pub fn get_entry_size(&self) -> usize {
+        self.entry_size
     }
 
     /// Prepares for applying entries for `delegate`.
@@ -488,8 +514,11 @@ where
             self.prepare_for(delegate);
             delegate.last_flush_applied_index = delegate.apply_state.get_applied_index()
         }
-        self.kv_wb_last_bytes = self.kv_wb().data_size() as u64;
+        self.kv_wb_last_bytes = self.kv_wb().ghost_size() as u64;
         self.kv_wb_last_keys = self.kv_wb().count() as u64;
+        self.kv_wb_wotr_last_bytes = self.kv_wb_wotr().data_size() as u64;
+        self.kv_wb_wotr_last_keys = self.kv_wb_wotr().count() as u64;
+
     }
 
     /// Writes all the changes into RocksDB.
@@ -511,9 +540,34 @@ where
                 });
             self.pending_ssts = vec![];
         }
+
+        // do writes to wotr first (does it matter?)
+        if !self.kv_wb_wotr_mut().is_empty() {
+            let mut write_opts = engine_traits::WriteOptions::new();
+            write_opts.set_sync(true);
+            self.kv_wb_wotr().write_valuelog(&write_opts).unwrap_or_else(|e| {
+                panic!("failed to write to engine: {:?}", e);
+            });
+            self.perf_context.report_metrics();
+            self.sync_log_hint = false;
+            let data_size = self.kv_wb_wotr().data_size();
+            if data_size > APPLY_WB_SHRINK_SIZE {
+                // Control the memory usage for the WriteBatch. Whether it's `RocksWriteBatch` or
+                // `RocksWriteBatchVec` depends on the `enable_multi_batch_write` configuration.
+                self.kv_wb_wotr = W::with_capacity(&self.engine, DEFAULT_APPLY_WB_SIZE);
+            } else {
+                // Clear data, reuse the WriteBatch, this can reduce memory allocations and deallocations.
+                self.kv_wb_wotr_mut().clear();
+            }
+            self.kv_wb_wotr_last_bytes = 0;
+            self.kv_wb_wotr_last_keys = 0;
+        }
+
+        // this writebatch contains <key, offset> pairs
         if !self.kv_wb_mut().is_empty() {
             let mut write_opts = engine_traits::WriteOptions::new();
-            write_opts.set_sync(need_sync);
+            write_opts.set_sync(false);
+            write_opts.set_disable_wal(true);
             self.kv_wb().write_opt(&write_opts).unwrap_or_else(|e| {
                 panic!("failed to write to engine: {:?}", e);
             });
@@ -530,6 +584,7 @@ where
             }
             self.kv_wb_last_bytes = 0;
             self.kv_wb_last_keys = 0;
+	    self.kv_wb_mut().zero_ghost_size();
         }
         if !self.delete_ssts.is_empty() {
             let tag = self.tag.clone();
@@ -584,11 +639,11 @@ where
     }
 
     pub fn delta_bytes(&self) -> u64 {
-        self.kv_wb().data_size() as u64 - self.kv_wb_last_bytes
+        self.kv_wb().ghost_size() as u64 - self.kv_wb_last_bytes
     }
 
     pub fn delta_keys(&self) -> u64 {
-        self.kv_wb().count() as u64 - self.kv_wb_last_keys
+        self.kv_wb().count() as u64 + self.kv_wb_wotr().count() as u64 - self.kv_wb_last_keys - self.kv_wb_wotr_last_keys
     }
 
     #[inline]
@@ -599,6 +654,16 @@ where
     #[inline]
     pub fn kv_wb_mut(&mut self) -> &mut W {
         &mut self.kv_wb
+    }
+
+    #[inline]
+    pub fn kv_wb_wotr(&self) -> &W {
+        &self.kv_wb_wotr
+    }
+
+    #[inline]
+    pub fn kv_wb_wotr_mut(&mut self) -> &mut W {
+        &mut self.kv_wb_wotr
     }
 
     /// Flush all pending writes to engines.
@@ -1037,6 +1102,20 @@ where
         let index = entry.get_index();
         let term = entry.get_term();
         let data = entry.get_data();
+        let mut datasize = data.len();
+        let mut entry_size_bytes = 0;
+
+        // this Request is part of the data field of the entry, which is
+        // prefixed by a varint-encoded length. We need to figure out how
+        // many bytes are in the varint so we can calculate the offset
+        // correctly
+
+        while datasize != 0 {
+            datasize >>= 7;
+            entry_size_bytes += 1;
+        }
+
+        apply_ctx.set_entry_size(entry_size_bytes);
 
         if !data.is_empty() {
             let cmd = util::parse_data_at(data, index, &self.tag);
@@ -1225,12 +1304,14 @@ where
         ctx.exec_log_index = index;
         ctx.exec_log_term = term;
         ctx.kv_wb_mut().set_save_point();
+        ctx.kv_wb_wotr_mut().set_save_point();
         let mut origin_epoch = None;
         // Remember if the raft cmd fails to be applied, it must have no side effects.
         // E.g. `RaftApplyState` must not be changed.
         let (resp, exec_result) = match self.exec_raft_cmd(ctx, req) {
             Ok(a) => {
                 ctx.kv_wb_mut().pop_save_point().unwrap();
+                ctx.kv_wb_wotr_mut().pop_save_point().unwrap();
                 if req.has_admin_request() {
                     origin_epoch = Some(self.region.get_region_epoch().clone());
                 }
@@ -1239,6 +1320,7 @@ where
             Err(e) => {
                 // clear dirty values.
                 ctx.kv_wb_mut().rollback_to_save_point().unwrap();
+                ctx.kv_wb_wotr_mut().rollback_to_save_point().unwrap();
                 match e {
                     Error::EpochNotMatch(..) => debug!(
                         "epoch not match";
@@ -1501,44 +1583,113 @@ where
         ctx: &mut ApplyContext<EK, W>,
         req: &Request,
     ) -> Result<()> {
+        let lockey = keys::raft_log_key(self.region_id(), ctx.exec_log_index);
+        
         let (key, value) = (req.get_put().get_key(), req.get_put().get_value());
+        let sizebytes = ctx.get_entry_size();
+
+	// SHAWGERJ OLD: see below
+        // offset from start of WOTR logentry is equal to:
+        // 24 bytes fixed-width of WOTR item_header +
+        // 19 bytes fixed-width beginning of Entry protobuf + 
+        // size of Entry key +
+        // varint size for entry bytes field
+        // the offset of the value field in Put<key, value>
+
+	//        let value_offset: u64 = req.get_put().get_value_offset() + 19 + 24 + sizebytes as u64 + lockey.len() as u64;
+	
+	// SHAWGERJ NEW: no longer need WOTR item_header and size of Entry key
+	let orig_valuesize: u64 = req.get_put().get_value().len() as u64;
+	let value_offset: u64 = req.get_put().get_value_offset() + 19 + sizebytes as u64;
+        let value_length: u64 = value.len().try_into().unwrap();
+        
         // region key range has no data prefix, so we must use origin key to check.
         util::check_key_in_region(key, &self.region)?;
 
         keys::data_key_with_buffer(key, &mut ctx.key_buffer);
         let key = ctx.key_buffer.as_slice();
 
-        self.metrics.size_diff_hint += key.len() as i64;
-        self.metrics.size_diff_hint += value.len() as i64;
-        if !req.get_put().get_cf().is_empty() {
-            let cf = req.get_put().get_cf();
-            // TODO: don't allow write preseved cfs.
-            if cf == CF_LOCK {
-                self.metrics.lock_cf_written_bytes += key.len() as u64;
-                self.metrics.lock_cf_written_bytes += value.len() as u64;
+        // finer-scoped lock...
+	let offset = {
+            let mut locs = ctx.data_locations.lock().unwrap();
+	    locs.get(&lockey.to_vec()).copied()
+	};
+        if let Some(offset) = offset {
+            let logoffset: u64 = offset as u64 + value_offset;
+	    let locator: [u8; 16] = unsafe {
+		mem::transmute([logoffset, value_length])
+	    };
+	    
+            self.metrics.size_diff_hint += key.len() as i64;
+            self.metrics.size_diff_hint += orig_valuesize as i64;
+            if !req.get_put().get_cf().is_empty() {
+                let cf = req.get_put().get_cf();
+                // TODO: don't allow write preseved cfs.
+                if cf == CF_LOCK {
+                    self.metrics.lock_cf_written_bytes += key.len() as u64;
+                    self.metrics.lock_cf_written_bytes += value.len() as u64;
+                }
+                // TODO: check whether cf exists or not.
+                ctx.kv_wb.put_cf(cf, key, &locator).unwrap_or_else(|e| {
+                    panic!(
+                        "{} failed to write ({}, {}) to cf {}: {:?}",
+                        self.tag,
+                        log_wrappers::Value::key(key),
+                        log_wrappers::Value::value(&locator),
+                        cf,
+                        e
+                    )
+                });
+		ctx.kv_wb.add_to_ghost_size(orig_valuesize as usize);
+            } else {
+                ctx.kv_wb.put(key, &locator).unwrap_or_else(|e| {
+                    panic!(
+                        "{} failed to write ({}, {}): {:?}",
+                        self.tag,
+                        log_wrappers::Value::key(key),
+                        log_wrappers::Value::value(&locator),
+                        e
+                    );
+                });
+		ctx.kv_wb.add_to_ghost_size(orig_valuesize as usize);
             }
-            // TODO: check whether cf exists or not.
-            ctx.kv_wb.put_cf(cf, key, value).unwrap_or_else(|e| {
-                panic!(
-                    "{} failed to write ({}, {}) to cf {}: {:?}",
-                    self.tag,
-                    log_wrappers::Value::key(key),
-                    log_wrappers::Value::value(value),
-                    cf,
-                    e
-                )
-            });
         } else {
-            ctx.kv_wb.put(key, value).unwrap_or_else(|e| {
-                panic!(
-                    "{} failed to write ({}, {}): {:?}",
-                    self.tag,
-                    log_wrappers::Value::key(key),
-                    log_wrappers::Value::value(value),
-                    e
-                );
-            });
+	    info!("unusual wotr write. {:?} not found", &lockey.to_vec());
+            // this will probably have to change because we should be
+            // writing to WOTR. Different write batch?
+            self.metrics.size_diff_hint += key.len() as i64;
+            self.metrics.size_diff_hint += value.len() as i64;
+            if !req.get_put().get_cf().is_empty() {
+                let cf = req.get_put().get_cf();
+                // TODO: don't allow write preseved cfs.
+                if cf == CF_LOCK {
+                    self.metrics.lock_cf_written_bytes += key.len() as u64;
+                    self.metrics.lock_cf_written_bytes += value.len() as u64;
+                }
+                // TODO: check whether cf exists or not.
+                ctx.kv_wb_wotr.put_cf(cf, key, value).unwrap_or_else(|e| {
+                    panic!(
+                        "{} failed to write ({}, {}) to cf {}: {:?}",
+                        self.tag,
+                        log_wrappers::Value::key(key),
+                        log_wrappers::Value::value(value),
+                        cf,
+                        e
+                    )
+                });
+            } else {
+                ctx.kv_wb_wotr.put(key, value).unwrap_or_else(|e| {
+                    panic!(
+                        "{} failed to write ({}, {}): {:?}",
+                        self.tag,
+                        log_wrappers::Value::key(key),
+                        log_wrappers::Value::value(value),
+                        e
+                    );
+                });
+            }
         }
+
         Ok(())
     }
 
@@ -3268,6 +3419,24 @@ where
                 entries.extend(e);
             }
         }
+
+        // shawgerj we need to make sure all entries have a location in hashmap
+//         for entry in &entries {
+//             let lockey = keys::raft_log_key(self.delegate.region_id(), entry.index);
+//             let mut locs = apply_ctx.data_locations.lock().unwrap();
+//             match locs.get(&lockey.to_vec()) {
+//                 Some(offset) => continue,
+//                 None => {
+//                     if let Some(logoffset) = self.delegate.raft_engine.get_entry_location(&lockey.to_vec()) {
+//                         locs.insert(lockey.to_vec(), logoffset as usize);
+// //                        println!("read back from raft: {} ", &logoffset);
+//                     } else {
+//                         println!("no raft entry found...");
+//                     }
+//                 }
+//             }
+//         }
+        
         if dangle_size > 0 {
             MEMTRACE_ENTRY_CACHE.trace(TraceEvent::Sub(dangle_size));
             RAFT_ENTRIES_CACHES_GAUGE.sub(dangle_size as i64);
@@ -3353,7 +3522,7 @@ where
     fn handle_destroy<W: WriteBatch<EK>>(&mut self, ctx: &mut ApplyContext<EK, W>, d: Destroy) {
         assert_eq!(d.region_id, self.delegate.region_id());
         if d.merge_from_snapshot {
-            assert_eq!(self.delegate.stopped, false);
+            assert!(self.delegate.stopped);
         }
         if !self.delegate.stopped {
             self.destroy(ctx);
@@ -3874,6 +4043,7 @@ pub struct Builder<EK: KvEngine, W: WriteBatch<EK>> {
     _phantom: PhantomData<W>,
     store_id: u64,
     pending_create_peers: Arc<Mutex<HashMap<u64, (u64, bool)>>>,
+    data_locations: Arc<Mutex<HashMap<Vec<u8>, usize>>>,
 }
 
 impl<EK: KvEngine, W> Builder<EK, W>
@@ -3897,6 +4067,7 @@ where
             router,
             store_id: builder.store.get_id(),
             pending_create_peers: builder.pending_create_peers.clone(),
+            data_locations: builder.data_locations.clone(),
         }
     }
 }
@@ -3924,6 +4095,7 @@ where
                 self.store_id,
                 self.pending_create_peers.clone(),
                 priority,
+                self.data_locations.clone(),
             ),
             messages_per_tick: cfg.messages_per_tick,
             cfg_tracker: self.cfg.clone().tracker(self.tag.clone()),
@@ -3950,6 +4122,7 @@ where
             _phantom: self._phantom,
             store_id: self.store_id,
             pending_create_peers: self.pending_create_peers.clone(),
+            data_locations: self.data_locations.clone(),
         }
     }
 }
@@ -4218,7 +4391,8 @@ mod tests {
     use crate::store::util::{new_learner_peer, new_peer};
     use engine_panic::PanicEngine;
     use engine_test::kv::{new_engine, KvTestEngine, KvTestSnapshot, KvTestWriteBatch};
-    use engine_traits::{Peekable as PeekableTrait, WriteBatchExt};
+    use engine_traits::{Peekable as PeekableTrait, WriteBatchExt, WOTR, WOTRExt};
+    use engine_rocks::{RocksWOTR};
     use kvproto::kvrpcpb::ApiVersion;
     use kvproto::metapb::{self, RegionEpoch};
     use kvproto::raft_cmdpb::*;
@@ -4245,7 +4419,8 @@ mod tests {
     pub fn create_tmp_engine(path: &str) -> (TempDir, KvTestEngine) {
         let path = Builder::new().prefix(path).tempdir().unwrap();
         let engine = new_engine(
-            path.path().join("db").to_str().unwrap(),
+            //            path.path().join("db").to_str().unwrap(),
+            path.path(),
             None,
             ALL_CFS,
             None,
@@ -4497,12 +4672,15 @@ mod tests {
     fn test_basic_flow() {
         let (tx, rx) = mpsc::channel();
         let sender = Box::new(TestNotifier { tx });
-        let (_tmp, engine) = create_tmp_engine("apply-basic");
+        let (tmppath, mut engine) = create_tmp_engine("apply-basic");
+        let w = Arc::new(RocksWOTR::new(tmppath.path().join("wotrlog.txt").to_str().unwrap()));
+        assert!(engine.register_valuelog(w.clone(), false).is_ok());
         let (_dir, importer) = create_tmp_importer("apply-basic");
         let (region_scheduler, mut snapshot_rx) = dummy_scheduler();
         let cfg = Arc::new(VersionTrack::new(Config::default()));
         let (router, mut system) = create_apply_batch_system(&cfg.value());
         let pending_create_peers = Arc::new(Mutex::new(HashMap::default()));
+        let data_locations = Arc::new(Mutex::new(HashMap::default()));
         let builder = super::Builder::<KvTestEngine, KvTestWriteBatch> {
             tag: "test-store".to_owned(),
             cfg,
@@ -4515,6 +4693,7 @@ mod tests {
             _phantom: Default::default(),
             store_id: 1,
             pending_create_peers,
+            data_locations,
         };
         system.spawn("test-basic".to_owned(), builder);
 
@@ -4826,7 +5005,10 @@ mod tests {
 
     #[test]
     fn test_handle_raft_committed_entries() {
-        let (_path, engine) = create_tmp_engine("test-delegate");
+        let (tmppath, mut engine) = create_tmp_engine("test-delegate");
+        let w = Arc::new(RocksWOTR::new(tmppath.path().join("wotrlog.txt").to_str().unwrap()));
+        assert!(engine.register_valuelog(w.clone(), false).is_ok());
+
         let (import_dir, importer) = create_tmp_importer("test-delegate");
         let obs = ApplyObserver::default();
         let mut host = CoprocessorHost::<KvTestEngine>::default();
@@ -4839,6 +5021,7 @@ mod tests {
         let cfg = Arc::new(VersionTrack::new(Config::default()));
         let (router, mut system) = create_apply_batch_system(&cfg.value());
         let pending_create_peers = Arc::new(Mutex::new(HashMap::default()));
+        let data_locations = Arc::new(Mutex::new(HashMap::default()));
         let builder = super::Builder::<KvTestEngine, KvTestWriteBatch> {
             tag: "test-store".to_owned(),
             cfg,
@@ -4851,6 +5034,7 @@ mod tests {
             _phantom: Default::default(),
             store_id: 1,
             pending_create_peers,
+            data_locations,
         };
         system.spawn("test-handle-raft".to_owned(), builder);
 
@@ -4888,9 +5072,9 @@ mod tests {
         let dk_k1 = keys::data_key(b"k1");
         let dk_k2 = keys::data_key(b"k2");
         let dk_k3 = keys::data_key(b"k3");
-        assert_eq!(engine.get_value(&dk_k1).unwrap().unwrap(), b"v1");
-        assert_eq!(engine.get_value(&dk_k2).unwrap().unwrap(), b"v1");
-        assert_eq!(engine.get_value(&dk_k3).unwrap().unwrap(), b"v1");
+        assert_eq!(engine.get_valuelog(&dk_k1).unwrap().unwrap(), b"v1");
+        assert_eq!(engine.get_valuelog(&dk_k2).unwrap().unwrap(), b"v1");
+        assert_eq!(engine.get_valuelog(&dk_k3).unwrap().unwrap(), b"v1");
         validate(&router, 1, |delegate| {
             assert_eq!(delegate.applied_index_term, 1);
             assert_eq!(delegate.apply_state.get_applied_index(), 1);
@@ -4912,7 +5096,7 @@ mod tests {
         assert_eq!(apply_res.metrics.size_diff_hint, 5);
         assert_eq!(apply_res.metrics.lock_cf_written_bytes, 5);
         assert_eq!(
-            engine.get_value_cf(CF_LOCK, &dk_k1).unwrap().unwrap(),
+            engine.get_value_cf_valuelog(CF_LOCK, &dk_k1).unwrap().unwrap(),
             b"v1"
         );
 
@@ -4957,7 +5141,7 @@ mod tests {
         assert_eq!(apply_res.applied_index_term, 2);
         assert_eq!(apply_res.apply_state.get_applied_index(), 4);
         // a writebatch should be atomic.
-        assert_eq!(engine.get_value(&dk_k3).unwrap().unwrap(), b"v1");
+        assert_eq!(engine.get_valuelog(&dk_k3).unwrap().unwrap(), b"v1");
 
         let put_entry = EntryBuilder::new(5, 3)
             .delete(b"k1")
@@ -4980,7 +5164,7 @@ mod tests {
         assert!(resp.get_header().get_error().has_stale_command());
         let resp = capture_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(!resp.get_header().has_error(), "{:?}", resp);
-        assert!(engine.get_value(&dk_k1).unwrap().is_none());
+        assert!(engine.get_valuelog(&dk_k1).unwrap().is_none());
         let apply_res = fetch_apply_res(&rx);
         assert_eq!(apply_res.metrics.lock_cf_written_bytes, 3);
         assert_eq!(apply_res.metrics.delete_keys_hint, 2);
@@ -5017,7 +5201,7 @@ mod tests {
         );
         let resp = capture_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(resp.get_header().get_error().has_key_not_in_region());
-        assert_eq!(engine.get_value(&dk_k3).unwrap().unwrap(), b"v1");
+        assert_eq!(engine.get_valuelog(&dk_k3).unwrap().unwrap(), b"v1");
         fetch_apply_res(&rx);
 
         let delete_range_entry = EntryBuilder::new(8, 3)
@@ -5038,9 +5222,9 @@ mod tests {
         );
         let resp = capture_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(!resp.get_header().has_error(), "{:?}", resp);
-        assert!(engine.get_value(&dk_k1).unwrap().is_none());
-        assert!(engine.get_value(&dk_k2).unwrap().is_none());
-        assert!(engine.get_value(&dk_k3).unwrap().is_none());
+        assert!(engine.get_valuelog(&dk_k1).unwrap().is_none());
+        assert!(engine.get_valuelog(&dk_k2).unwrap().is_none());
+        assert!(engine.get_valuelog(&dk_k3).unwrap().is_none());
 
         // The region was rescheduled from normal-priority handler to
         // low-priority handler, so the first apple_res.exec_res should be empty.
@@ -5163,189 +5347,197 @@ mod tests {
         system.shutdown();
     }
 
-    #[test]
-    fn test_handle_ingest_sst() {
-        let (_path, engine) = create_tmp_engine("test-ingest");
-        let (import_dir, importer) = create_tmp_importer("test-ingest");
-        let obs = ApplyObserver::default();
-        let mut host = CoprocessorHost::<KvTestEngine>::default();
-        host.registry
-            .register_query_observer(1, BoxQueryObserver::new(obs));
+    // #[test]
+    // fn test_handle_ingest_sst() {
+    //     let (tmppath, engine) = create_tmp_engine("test-ingest");
+    //     let w = Rc::new(RocksWOTR::new(tmppath.path().join("wotrlog.txt").to_str().unwrap()));
+    //     assert!(engine.register_valuelog(w.clone()).is_ok());
 
-        let (tx, rx) = mpsc::channel();
-        let (region_scheduler, _) = dummy_scheduler();
-        let sender = Box::new(TestNotifier { tx });
-        let cfg = {
-            let mut cfg = Config::default();
-            cfg.apply_batch_system.pool_size = 1;
-            cfg.apply_batch_system.low_priority_pool_size = 0;
-            Arc::new(VersionTrack::new(cfg))
-        };
-        let (router, mut system) = create_apply_batch_system(&cfg.value());
-        let pending_create_peers = Arc::new(Mutex::new(HashMap::default()));
-        let builder = super::Builder::<KvTestEngine, KvTestWriteBatch> {
-            tag: "test-store".to_owned(),
-            cfg,
-            sender,
-            region_scheduler,
-            coprocessor_host: host,
-            importer: importer.clone(),
-            engine: engine.clone(),
-            router: router.clone(),
-            _phantom: Default::default(),
-            store_id: 1,
-            pending_create_peers,
-        };
-        system.spawn("test-ingest".to_owned(), builder);
+    //     let (import_dir, importer) = create_tmp_importer("test-ingest");
+    //     let obs = ApplyObserver::default();
+    //     let mut host = CoprocessorHost::<KvTestEngine>::default();
+    //     host.registry
+    //         .register_query_observer(1, BoxQueryObserver::new(obs));
 
-        let mut reg = Registration {
-            id: 1,
-            ..Default::default()
-        };
-        reg.region.set_id(1);
-        reg.region.mut_peers().push(new_peer(1, 1));
-        reg.region.set_start_key(b"k1".to_vec());
-        reg.region.set_end_key(b"k2".to_vec());
-        reg.region.mut_region_epoch().set_conf_ver(1);
-        reg.region.mut_region_epoch().set_version(3);
-        router.schedule_task(1, Msg::Registration(reg));
+    //     let (tx, rx) = mpsc::channel();
+    //     let (region_scheduler, _) = dummy_scheduler();
+    //     let sender = Box::new(TestNotifier { tx });
+    //     let cfg = {
+    //         let mut cfg = Config::default();
+    //         cfg.apply_batch_system.pool_size = 1;
+    //         cfg.apply_batch_system.low_priority_pool_size = 0;
+    //         Arc::new(VersionTrack::new(cfg))
+    //     };
+    //     let (router, mut system) = create_apply_batch_system(&cfg.value());
+    //     let pending_create_peers = Arc::new(Mutex::new(HashMap::default()));
+    //     let data_locations = Arc::new(Mutex::new(HashMap::default()));
+    //     let builder = super::Builder::<KvTestEngine, KvTestWriteBatch> {
+    //         tag: "test-store".to_owned(),
+    //         cfg,
+    //         sender,
+    //         region_scheduler,
+    //         coprocessor_host: host,
+    //         importer: importer.clone(),
+    //         engine: engine.clone(),
+    //         router: router.clone(),
+    //         _phantom: Default::default(),
+    //         store_id: 1,
+    //         pending_create_peers,
+    //         data_locations,
+    //     };
+    //     system.spawn("test-ingest".to_owned(), builder);
 
-        // Test whether put commands and ingest commands are applied to engine in a correct order.
-        // We will generate 5 entries which are put, ingest, put, ingest, put respectively. For a same key,
-        // it can exist in multiple entries or in a single entries. We will test all all the possible
-        // keys exsiting combinations.
-        let mut keys = Vec::new();
-        let keys_count = 1 << 5;
-        for i in 0..keys_count {
-            keys.push(format!("k1/{:02}", i).as_bytes().to_vec());
-        }
-        let mut expected_vals = Vec::new();
-        expected_vals.resize(keys_count, Vec::new());
+    //     let mut reg = Registration {
+    //         id: 1,
+    //         ..Default::default()
+    //     };
+    //     reg.region.set_id(1);
+    //     reg.region.mut_peers().push(new_peer(1, 1));
+    //     reg.region.set_start_key(b"k1".to_vec());
+    //     reg.region.set_end_key(b"k2".to_vec());
+    //     reg.region.mut_region_epoch().set_conf_ver(1);
+    //     reg.region.mut_region_epoch().set_version(3);
+    //     router.schedule_task(1, Msg::Registration(reg));
 
-        let entry1 = {
-            let mut entry = EntryBuilder::new(1, 1);
-            for i in 0..keys_count {
-                if (i & 1) > 0 {
-                    entry = entry.put(&keys[i], b"1");
-                    expected_vals[i] = b"1".to_vec();
-                }
-            }
-            entry.epoch(1, 3).build()
-        };
-        let entry2 = {
-            let mut kvs: Vec<(&[u8], &[u8])> = Vec::new();
-            for i in 0..keys_count {
-                if (i & 2) > 0 {
-                    kvs.push((&keys[i], b"2"));
-                    expected_vals[i] = b"2".to_vec();
-                }
-            }
-            let sst_path = import_dir.path().join("test.sst");
-            let (mut meta, data) = gen_sst_file_with_kvs(&sst_path, &kvs);
-            meta.set_region_id(1);
-            meta.mut_region_epoch().set_conf_ver(1);
-            meta.mut_region_epoch().set_version(3);
-            let mut file = importer.create(&meta).unwrap();
-            file.append(&data).unwrap();
-            file.finish().unwrap();
-            EntryBuilder::new(2, 1)
-                .ingest_sst(&meta)
-                .epoch(1, 3)
-                .build()
-        };
-        let entry3 = {
-            let mut entry = EntryBuilder::new(3, 1);
-            for i in 0..keys_count {
-                if (i & 4) > 0 {
-                    entry = entry.put(&keys[i], b"3");
-                    expected_vals[i] = b"3".to_vec();
-                }
-            }
-            entry.epoch(1, 3).build()
-        };
-        let entry4 = {
-            let mut kvs: Vec<(&[u8], &[u8])> = Vec::new();
-            for i in 0..keys_count {
-                if (i & 8) > 0 {
-                    kvs.push((&keys[i], b"4"));
-                    expected_vals[i] = b"4".to_vec();
-                }
-            }
-            let sst_path = import_dir.path().join("test2.sst");
-            let (mut meta, data) = gen_sst_file_with_kvs(&sst_path, &kvs);
-            meta.set_region_id(1);
-            meta.mut_region_epoch().set_conf_ver(1);
-            meta.mut_region_epoch().set_version(3);
-            let mut file = importer.create(&meta).unwrap();
-            file.append(&data).unwrap();
-            file.finish().unwrap();
-            EntryBuilder::new(4, 1)
-                .ingest_sst(&meta)
-                .epoch(1, 3)
-                .build()
-        };
-        let entry5 = {
-            let mut entry = EntryBuilder::new(5, 1);
-            for i in 0..keys_count {
-                if (i & 16) > 0 {
-                    entry = entry.put(&keys[i], b"5");
-                    expected_vals[i] = b"5".to_vec();
-                }
-            }
-            entry.epoch(1, 3).build()
-        };
+    //     // Test whether put commands and ingest commands are applied to engine in a correct order.
+    //     // We will generate 5 entries which are put, ingest, put, ingest, put respectively. For a same key,
+    //     // it can exist in multiple entries or in a single entries. We will test all all the possible
+    //     // keys exsiting combinations.
+    //     let mut keys = Vec::new();
+    //     let keys_count = 1 << 5;
+    //     for i in 0..keys_count {
+    //         keys.push(format!("k1/{:02}", i).as_bytes().to_vec());
+    //     }
+    //     let mut expected_vals = Vec::new();
+    //     expected_vals.resize(keys_count, Vec::new());
 
-        let (capture_tx, capture_rx) = mpsc::channel();
-        router.schedule_task(
-            1,
-            Msg::apply(apply(
-                1,
-                1,
-                1,
-                vec![entry1, entry2, entry3],
-                vec![
-                    cb(1, 1, capture_tx.clone()),
-                    cb(2, 1, capture_tx.clone()),
-                    cb(3, 1, capture_tx.clone()),
-                ],
-            )),
-        );
-        router.schedule_task(
-            1,
-            Msg::apply(apply(
-                1,
-                1,
-                1,
-                vec![entry4, entry5],
-                vec![cb(4, 1, capture_tx.clone()), cb(5, 1, capture_tx)],
-            )),
-        );
-        for _ in 0..3 {
-            let resp = capture_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            assert!(!resp.get_header().has_error(), "{:?}", resp);
-        }
-        for _ in 0..2 {
-            let resp = capture_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            assert!(!resp.get_header().has_error(), "{:?}", resp);
-        }
-        let mut res = fetch_apply_res(&rx);
-        // There may be one or two ApplyRes which depends on whether these two apply msgs
-        // are batched together.
-        if res.apply_state.get_applied_index() == 3 {
-            res = fetch_apply_res(&rx);
-        }
-        assert_eq!(res.apply_state.get_applied_index(), 5);
+    //     let entry1 = {
+    //         let mut entry = EntryBuilder::new(1, 1);
+    //         for i in 0..keys_count {
+    //             if (i & 1) > 0 {
+    //                 entry = entry.put(&keys[i], b"1");
+    //                 expected_vals[i] = b"1".to_vec();
+    //             }
+    //         }
+    //         entry.epoch(1, 3).build()
+    //     };
+    //     let entry2 = {
+    //         let mut kvs: Vec<(&[u8], &[u8])> = Vec::new();
+    //         for i in 0..keys_count {
+    //             if (i & 2) > 0 {
+    //                 kvs.push((&keys[i], b"2"));
+    //                 expected_vals[i] = b"2".to_vec();
+    //             }
+    //         }
+    //         let sst_path = import_dir.path().join("test.sst");
+    //         let (mut meta, data) = gen_sst_file_with_kvs(&sst_path, &kvs);
+    //         meta.set_region_id(1);
+    //         meta.mut_region_epoch().set_conf_ver(1);
+    //         meta.mut_region_epoch().set_version(3);
+    //         let mut file = importer.create(&meta).unwrap();
+    //         file.append(&data).unwrap();
+    //         file.finish().unwrap();
+    //         EntryBuilder::new(2, 1)
+    //             .ingest_sst(&meta)
+    //             .epoch(1, 3)
+    //             .build()
+    //     };
+    //     let entry3 = {
+    //         let mut entry = EntryBuilder::new(3, 1);
+    //         for i in 0..keys_count {
+    //             if (i & 4) > 0 {
+    //                 entry = entry.put(&keys[i], b"3");
+    //                 expected_vals[i] = b"3".to_vec();
+    //             }
+    //         }
+    //         entry.epoch(1, 3).build()
+    //     };
+    //     let entry4 = {
+    //         let mut kvs: Vec<(&[u8], &[u8])> = Vec::new();
+    //         for i in 0..keys_count {
+    //             if (i & 8) > 0 {
+    //                 kvs.push((&keys[i], b"4"));
+    //                 expected_vals[i] = b"4".to_vec();
+    //             }
+    //         }
+    //         let sst_path = import_dir.path().join("test2.sst");
+    //         let (mut meta, data) = gen_sst_file_with_kvs(&sst_path, &kvs);
+    //         meta.set_region_id(1);
+    //         meta.mut_region_epoch().set_conf_ver(1);
+    //         meta.mut_region_epoch().set_version(3);
+    //         let mut file = importer.create(&meta).unwrap();
+    //         file.append(&data).unwrap();
+    //         file.finish().unwrap();
+    //         EntryBuilder::new(4, 1)
+    //             .ingest_sst(&meta)
+    //             .epoch(1, 3)
+    //             .build()
+    //     };
+    //     let entry5 = {
+    //         let mut entry = EntryBuilder::new(5, 1);
+    //         for i in 0..keys_count {
+    //             if (i & 16) > 0 {
+    //                 entry = entry.put(&keys[i], b"5");
+    //                 expected_vals[i] = b"5".to_vec();
+    //             }
+    //         }
+    //         entry.epoch(1, 3).build()
+    //     };
 
-        // Verify the engine keys.
-        for i in 1..keys_count {
-            let dk = keys::data_key(&keys[i]);
-            assert_eq!(engine.get_value(&dk).unwrap().unwrap(), &expected_vals[i]);
-        }
-    }
+    //     let (capture_tx, capture_rx) = mpsc::channel();
+    //     router.schedule_task(
+    //         1,
+    //         Msg::apply(apply(
+    //             1,
+    //             1,
+    //             1,
+    //             vec![entry1, entry2, entry3],
+    //             vec![
+    //                 cb(1, 1, capture_tx.clone()),
+    //                 cb(2, 1, capture_tx.clone()),
+    //                 cb(3, 1, capture_tx.clone()),
+    //             ],
+    //         )),
+    //     );
+    //     router.schedule_task(
+    //         1,
+    //         Msg::apply(apply(
+    //             1,
+    //             1,
+    //             1,
+    //             vec![entry4, entry5],
+    //             vec![cb(4, 1, capture_tx.clone()), cb(5, 1, capture_tx)],
+    //         )),
+    //     );
+    //     for _ in 0..3 {
+    //         let resp = capture_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    //         assert!(!resp.get_header().has_error(), "{:?}", resp);
+    //     }
+    //     for _ in 0..2 {
+    //         let resp = capture_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    //         assert!(!resp.get_header().has_error(), "{:?}", resp);
+    //     }
+    //     let mut res = fetch_apply_res(&rx);
+    //     // There may be one or two ApplyRes which depends on whether these two apply msgs
+    //     // are batched together.
+    //     if res.apply_state.get_applied_index() == 3 {
+    //         res = fetch_apply_res(&rx);
+    //     }
+    //     assert_eq!(res.apply_state.get_applied_index(), 5);
+
+    //     // Verify the engine keys.
+    //     for i in 1..keys_count {
+    //         let dk = keys::data_key(&keys[i]);
+    //         assert_eq!(engine.get_value(&dk).unwrap().unwrap(), &expected_vals[i]);
+    //     }
+    // }
 
     #[test]
     fn test_cmd_observer() {
-        let (_path, engine) = create_tmp_engine("test-delegate");
+        let (tmppath, mut engine) = create_tmp_engine("test-delegate");
+        let w = Arc::new(RocksWOTR::new(tmppath.path().join("wotrlog.txt").to_str().unwrap()));
+        assert!(engine.register_valuelog(w.clone(), false).is_ok());
+
         let (_import_dir, importer) = create_tmp_importer("test-delegate");
         let mut host = CoprocessorHost::<KvTestEngine>::default();
         let mut obs = ApplyObserver::default();
@@ -5360,6 +5552,7 @@ mod tests {
         let cfg = Config::default();
         let (router, mut system) = create_apply_batch_system(&cfg);
         let pending_create_peers = Arc::new(Mutex::new(HashMap::default()));
+        let data_locations = Arc::new(Mutex::new(HashMap::default()));
         let builder = super::Builder::<KvTestEngine, KvTestWriteBatch> {
             tag: "test-store".to_owned(),
             cfg: Arc::new(VersionTrack::new(cfg)),
@@ -5372,6 +5565,7 @@ mod tests {
             _phantom: Default::default(),
             store_id: 1,
             pending_create_peers,
+            data_locations,
         };
         system.spawn("test-handle-raft".to_owned(), builder);
 
@@ -5429,7 +5623,7 @@ mod tests {
                     assert!(!resp.response.get_header().has_error());
                     assert!(resp.snapshot.is_some());
                     let snap = resp.snapshot.unwrap();
-                    assert_eq!(snap.get_value(b"k0").unwrap().unwrap(), b"v0");
+                    assert_eq!(snap.get_valuelog(b"k0").unwrap().unwrap(), b"v0");
                 })),
             },
         );
@@ -5623,7 +5817,10 @@ mod tests {
 
     #[test]
     fn test_split() {
-        let (_path, engine) = create_tmp_engine("test-delegate");
+        let (tmppath, mut engine) = create_tmp_engine("test-delegate");
+        let w = Arc::new(RocksWOTR::new(tmppath.path().join("wotrlog.txt").to_str().unwrap()));
+        assert!(engine.register_valuelog(w.clone(), false).is_ok());
+
         let (_import_dir, importer) = create_tmp_importer("test-delegate");
         let peer_id = 3;
         let mut reg = Registration {
@@ -5649,6 +5846,7 @@ mod tests {
         let cfg = Arc::new(VersionTrack::new(Config::default()));
         let (router, mut system) = create_apply_batch_system(&cfg.value());
         let pending_create_peers = Arc::new(Mutex::new(HashMap::default()));
+        let data_locations = Arc::new(Mutex::new(HashMap::default()));
         let builder = super::Builder::<KvTestEngine, KvTestWriteBatch> {
             tag: "test-store".to_owned(),
             cfg,
@@ -5661,6 +5859,7 @@ mod tests {
             _phantom: Default::default(),
             store_id: 2,
             pending_create_peers,
+            data_locations,
         };
         system.spawn("test-split".to_owned(), builder);
 

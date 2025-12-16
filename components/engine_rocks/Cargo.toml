@@ -45,15 +45,16 @@ tempfile = "3.0"
 serde = "1.0"
 serde_derive = "1.0"
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
-raft = { version = "0.6.0-alpha", default-features = false, features = ["protobuf-codec"] }
+raft = { version = "0.6.0", default-features = false, features = ["protobuf-codec"] }
 protobuf = "2"
 fail = "0.5"
 case_macros = { path = "../case_macros" }
 
 [dependencies.rocksdb]
-git = "https://github.com/tikv/rust-rocksdb.git"
+path = "/software/rust-rocksdb-1"
+#git = "https://github.com/shawgerj/rust-rocksdb-1.git"
 package = "rocksdb"
-branch = "tikv-5.4"
+#branch = "wotr"
 features = ["encryption", "static_libcpp"]
 
 [dev-dependencies]

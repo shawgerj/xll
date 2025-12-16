@@ -6,7 +6,6 @@
 
 #![feature(min_specialization)]
 #![feature(negative_impls)]
-#![feature(generic_associated_types)]
 
 #[macro_use]
 extern crate derive_more;
@@ -234,7 +233,9 @@ pub trait Engine: Send + Clone + 'static {
 /// at a specific timestamp. This snapshot is lower-level, a view of the underlying storage.
 pub trait Snapshot: Sync + Send + Clone {
     type Iter: Iterator;
-    type Ext<'a>: SnapshotExt;
+    type Ext<'a>: SnapshotExt
+    where
+        Self: 'a;
 
     /// Get the value associated with `key` in default column family
     fn get(&self, key: &Key) -> Result<Option<Value>>;
@@ -244,6 +245,9 @@ pub trait Snapshot: Sync + Send + Clone {
 
     /// Get the value associated with `key` in `cf` column family, with Options in `opts`
     fn get_cf_opt(&self, opts: ReadOptions, cf: CfName, key: &Key) -> Result<Option<Value>>;
+
+    // "position" get on WOTR valuelog
+    fn get_cf_wotr(&self, cf: CfName, key: &Key) -> Result<Option<Value>>;
     fn iter(&self, iter_opt: IterOptions) -> Result<Self::Iter>;
     fn iter_cf(&self, cf: CfName, iter_opt: IterOptions) -> Result<Self::Iter>;
     // The minimum key this snapshot can retrieve.

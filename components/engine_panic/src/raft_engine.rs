@@ -2,7 +2,7 @@
 
 use crate::engine::PanicEngine;
 use crate::write_batch::PanicWriteBatch;
-use engine_traits::{Error, RaftEngine, RaftEngineReadOnly, RaftLogBatch, Result};
+use engine_traits::{Error, RaftEngine, RaftEngineReadOnly, RaftLogBatch, Result, DBVector};
 use kvproto::raft_serverpb::RaftLocalState;
 use raft::eraftpb::Entry;
 
@@ -15,6 +15,10 @@ impl RaftEngineReadOnly for PanicEngine {
         panic!()
     }
 
+    fn get_entry_location(&self, key: &[u8]) -> Option<u64> {
+        panic!()
+    }
+    
     fn fetch_entries_to(
         &self,
         region_id: u64,
@@ -42,7 +46,17 @@ impl RaftEngine for PanicEngine {
         panic!()
     }
 
-    fn consume(&self, batch: &mut Self::LogBatch, sync_log: bool) -> Result<usize> {
+    fn get_keys<'a>(&self, batch: &'a Self::LogBatch) -> Option<Vec<&'a [u8]>> {
+        panic!()
+    }
+
+    fn consume(&self, batch: &mut Self::LogBatch, sync_log: bool
+    ) -> Result<(usize, Vec<usize>)> {
+        panic!()
+    }
+
+    fn consume_to_lsm(&self, batch: &Self::LogBatch, sync_log: bool
+    ) -> Result<usize> {
         panic!()
     }
 
@@ -52,7 +66,17 @@ impl RaftEngine for PanicEngine {
         sync_log: bool,
         max_capacity: usize,
         shrink_to: usize,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Vec<usize>)> {
+        panic!()
+    }
+
+    fn shrink(
+        &self,
+        batch: &mut Self::LogBatch,
+        data_size: usize,
+        max_capacity: usize,
+        shrink_to: usize,
+    ) -> Result<()> {
         panic!()
     }
 
@@ -66,7 +90,8 @@ impl RaftEngine for PanicEngine {
         panic!()
     }
 
-    fn append(&self, raft_group_id: u64, entries: Vec<Entry>) -> Result<usize> {
+    fn append(&self, raft_group_id: u64, entries: Vec<Entry>)
+              -> Result<(usize, Vec<usize>)> {
         panic!()
     }
 

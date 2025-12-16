@@ -2474,7 +2474,7 @@ pub struct TxnTestSnapshot<S: Snapshot> {
 
 impl<S: Snapshot> Snapshot for TxnTestSnapshot<S> {
     type Iter = S::Iter;
-    type Ext<'a> = TxnTestSnapshotExt<'a>;
+    type Ext<'a> = TxnTestSnapshotExt<'a> where S: 'a;
 
     fn get(&self, key: &Key) -> tikv_kv::Result<Option<Value>> {
         self.snapshot.get(key)
@@ -2491,6 +2491,11 @@ impl<S: Snapshot> Snapshot for TxnTestSnapshot<S> {
         key: &Key,
     ) -> tikv_kv::Result<Option<Value>> {
         self.snapshot.get_cf_opt(opts, cf, key)
+    }
+
+    fn get_cf_wotr(&self, _cf: CfName, _key: &Key)
+                   -> tikv_kv::Result<Option<Value>> {
+        panic!()
     }
 
     fn iter(&self, iter_opt: engine_traits::IterOptions) -> tikv_kv::Result<Self::Iter> {

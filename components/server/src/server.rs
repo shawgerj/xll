@@ -28,10 +28,10 @@ use std::{
 use cdc::{CdcConfigManager, MemoryQuota};
 use concurrency_manager::ConcurrencyManager;
 use encryption_export::{data_key_manager_from_config, DataKeyManager};
-use engine_rocks::{from_rocks_compression_type, get_env, FlowInfo, RocksEngine};
+use engine_rocks::{from_rocks_compression_type, get_env, FlowInfo, RocksEngine, RocksWOTR};
 use engine_traits::{
     compaction_job::CompactionJobInfo, CFOptionsExt, ColumnFamilyOptions, Engines,
-    FlowControlFactorsExt, KvEngine, MiscExt, RaftEngine, CF_DEFAULT, CF_LOCK, CF_WRITE,
+    FlowControlFactorsExt, KvEngine, MiscExt, RaftEngine, CF_DEFAULT, CF_LOCK, CF_WRITE, WOTR, WOTRExt,
 };
 use error_code::ErrorCodeExt;
 use file_system::{
@@ -190,6 +190,7 @@ struct TiKVServer<ER: RaftEngine> {
     concurrency_manager: ConcurrencyManager,
     env: Arc<Environment>,
     background_worker: Worker,
+    valuelog_mgr: Arc<RocksWOTR>,
 }
 
 struct TiKVEngines<EK: KvEngine, ER: RaftEngine> {
@@ -257,6 +258,8 @@ impl<ER: RaftEngine> TiKVServer<ER> {
         let latest_ts = block_on(pd_client.get_tso()).expect("failed to get timestamp from PD");
         let concurrency_manager = ConcurrencyManager::new(latest_ts);
 
+        let valuelog_mgr = Arc::new(RocksWOTR::new(&config.valuelog.path));
+
         TiKVServer {
             config,
             cfg_controller: Some(cfg_controller),
@@ -280,6 +283,7 @@ impl<ER: RaftEngine> TiKVServer<ER> {
             background_worker,
             flow_info_sender: None,
             flow_info_receiver: None,
+            valuelog_mgr,
         }
     }
 
@@ -1301,7 +1305,11 @@ impl TiKVServer<RocksEngine> {
         let shared_block_cache = block_cache.is_some();
         kv_engine.set_shared_block_cache(shared_block_cache);
         raft_engine.set_shared_block_cache(shared_block_cache);
-        let engines = Engines::new(kv_engine, raft_engine);
+
+        let mut engines = Engines::new(kv_engine, raft_engine);
+        // recover the raft log, do not recover the kv log (tikv must do this later)
+        assert!(engines.raft.register_valuelog(self.valuelog_mgr.clone(), true).is_ok());
+        assert!(engines.kv.register_valuelog(self.valuelog_mgr.clone(), false).is_ok());
 
         check_and_dump_raft_engine(
             &self.config,

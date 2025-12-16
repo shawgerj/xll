@@ -8,22 +8,47 @@ use engine_traits::{
     RaftLogBatch, RaftLogGCTask, Result, SyncMutable, WriteBatch, WriteBatchExt, WriteOptions,
     CF_DEFAULT,
 };
+use crate::db_vector::RocksDBVector;
 use kvproto::raft_serverpb::RaftLocalState;
 use protobuf::Message;
 use raft::eraftpb::Entry;
 use tikv_util::{box_err, box_try};
+use std::ops::Deref;
 
 const RAFT_LOG_MULTI_GET_CNT: u64 = 8;
 
 impl RaftEngineReadOnly for RocksEngine {
+//    type DBVector =  RocksDBVector;
     fn get_raft_state(&self, raft_group_id: u64) -> Result<Option<RaftLocalState>> {
         let key = keys::raft_state_key(raft_group_id);
-        self.get_msg_cf(CF_DEFAULT, &key)
+        self.get_msg_cf_valuelog(CF_DEFAULT, &key)
     }
 
     fn get_entry(&self, raft_group_id: u64, index: u64) -> Result<Option<Entry>> {
         let key = keys::raft_log_key(raft_group_id, index);
-        self.get_msg_cf(CF_DEFAULT, &key)
+        self.get_msg_cf_valuelog(CF_DEFAULT, &key)
+    }
+
+    // presume we already know the key
+    fn get_entry_location(&self, key: &[u8]) -> Option<u64> {
+        match self.get_value(&key) {
+            Ok(result) => {
+                if let Some(logoffset) = result {
+		    let value = unsafe {
+		        let vptr = logoffset.as_ptr() as *const u64;
+		        *vptr
+		    };
+//		    let value = u64::from_le_bytes(varr);
+//                    let data = std::str::from_utf8(&logoffset).ok()?;
+//                    let value: u64 = data.parse().ok()?;
+                    println!("got value {}", value);
+                    Some(value)
+                } else {
+                    return None;
+                }
+            },
+            Err(_) => { return None; }
+        }
     }
 
     fn fetch_entries_to(
@@ -40,12 +65,17 @@ impl RaftEngineReadOnly for RocksEngine {
             // If election happens in inactive regions, they will just try to fetch one empty log.
             for i in low..high {
                 if total_size > 0 && total_size >= max_size {
+                    println!("case0");
                     break;
                 }
                 let key = keys::raft_log_key(region_id, i);
-                match self.get_value(&key) {
-                    Ok(None) => return Err(Error::EntriesCompacted),
+                match self.get_valuelog(&key) {
+                    Ok(None) => {
+                        println!("err1");
+                        return Err(Error::EntriesCompacted)
+                    }
                     Ok(Some(v)) => {
+                        println!("case1");
                         let mut entry = Entry::default();
                         entry.merge_from_bytes(&v)?;
                         assert_eq!(entry.get_index(), i);
@@ -53,11 +83,15 @@ impl RaftEngineReadOnly for RocksEngine {
                         total_size += v.len();
                         count += 1;
                     }
-                    Err(e) => return Err(box_err!(e)),
+                    Err(e) => {
+                        println!("err2");
+                        return Err(box_err!(e))
+                    }
                 }
             }
             return Ok(count);
         }
+        println!("out of the loop");
 
         let (mut check_compacted, mut next_index) = (true, low);
         let start_key = keys::raft_log_key(region_id, low);
@@ -66,9 +100,11 @@ impl RaftEngineReadOnly for RocksEngine {
             &start_key,
             &end_key,
             true, // fill_cache
-            |_, value| {
+	    false, // use_wotr disabled for raft keys
+            |key, _value| {
+                let realvalue = self.get_valuelog(key).unwrap().unwrap();
                 let mut entry = Entry::default();
-                entry.merge_from_bytes(value)?;
+                entry.merge_from_bytes(&realvalue)?;
 
                 if check_compacted {
                     if entry.get_index() != low {
@@ -82,7 +118,7 @@ impl RaftEngineReadOnly for RocksEngine {
                 next_index += 1;
 
                 buf.push(entry);
-                total_size += value.len();
+                total_size += realvalue.len();
                 count += 1;
                 Ok(total_size < max_size)
             },
@@ -105,9 +141,11 @@ impl RaftEngineReadOnly for RocksEngine {
             &start_key,
             &end_key,
             false, // fill_cache
-            |_, value| {
+	    false, // use_wotr (shawgerj: we could do a better job here if the wotr iterator could either use GetExternal or GetP. But right now we do the extra reads with GetExternal in tikv 
+            |key, _value| {
+                let realvalue = self.get_valuelog(key).unwrap().unwrap();
                 let mut entry = Entry::default();
-                entry.merge_from_bytes(value)?;
+                entry.merge_from_bytes(&realvalue)?;
                 buf.push(entry);
                 Ok(true)
             },
@@ -162,14 +200,46 @@ impl RaftEngine for RocksEngine {
         self.sync_wal()
     }
 
-    fn consume(&self, batch: &mut Self::LogBatch, sync_log: bool) -> Result<usize> {
+    fn get_keys<'a>(&self, batch: &'a Self::LogBatch) -> Option<Vec<&'a [u8]>> {
+        // // iterate through the batch, and return a vector of all the keys
+        // let batch_iter = batch.as_inner().iter();
+        // let mut keys = Vec::new();
+
+        // for i in batch_iter {
+        //     let (value_type, _column_family, key, _val) = i;
+           
+        //     if value_type == DBValueType::TypeValue {
+        //         keys.push(key);
+        //     }
+        // }
+        // Some(keys)
+        batch.as_inner().keys_to_write()
+    }
+
+    fn consume(&self,
+               batch: &mut Self::LogBatch,
+               sync_log: bool
+    ) -> Result<(usize, Vec<usize>)> {
+        let bytes = batch.data_size();
+        let mut opts = WriteOptions::default();
+        opts.set_sync(sync_log);
+        opts.set_disable_wal(true);
+        let offsets = batch.write_valuelog(&opts)?;
+        batch.clear();
+        Ok((bytes, offsets))
+    }
+
+    fn consume_to_lsm(&self,
+               batch: &Self::LogBatch,
+               sync_log: bool
+    ) -> Result<usize> {
         let bytes = batch.data_size();
         let mut opts = WriteOptions::default();
         opts.set_sync(sync_log);
         batch.write_opt(&opts)?;
-        batch.clear();
         Ok(bytes)
     }
+
 
     fn consume_and_shrink(
         &self,
@@ -177,12 +247,26 @@ impl RaftEngine for RocksEngine {
         sync_log: bool,
         max_capacity: usize,
         shrink_to: usize,
-    ) -> Result<usize> {
-        let data_size = self.consume(batch, sync_log)?;
+    ) -> Result<(usize, Vec<usize>)> {
+        let (data_size, offsets) = self.consume(batch, sync_log)?;
         if data_size > max_capacity {
             *batch = self.write_batch_with_cap(shrink_to);
         }
-        Ok(data_size)
+        Ok((data_size, offsets))
+    }
+
+    fn shrink(
+        &self,
+        batch: &mut Self::LogBatch,
+        data_size: usize,
+        max_capacity: usize,
+        shrink_to: usize,
+    ) -> Result<()> {
+        batch.clear();
+        if data_size > max_capacity {
+            *batch = self.write_batch_with_cap(shrink_to);
+        }
+        Ok(())
     }
 
     fn clean(
@@ -219,7 +303,10 @@ impl RaftEngine for RocksEngine {
         Ok(())
     }
 
-    fn append(&self, raft_group_id: u64, entries: Vec<Entry>) -> Result<usize> {
+    // this could be really problematic with WOTR but I haven't actually
+    // found an instance of it being called. Ignore for now
+    fn append(&self, raft_group_id: u64, entries: Vec<Entry>
+    ) -> Result<(usize, Vec<usize>)> {
         let mut wb = RocksWriteBatch::new(self.as_inner().clone());
         let buf = Vec::with_capacity(1024);
         wb.append_impl(raft_group_id, &entries, buf)?;
@@ -227,7 +314,8 @@ impl RaftEngine for RocksEngine {
     }
 
     fn put_raft_state(&self, raft_group_id: u64, state: &RaftLocalState) -> Result<()> {
-        self.put_msg(&keys::raft_state_key(raft_group_id), state)
+        self.put_msg_valuelog(&keys::raft_state_key(raft_group_id), state)?;
+        Ok(())
     }
 
     fn batch_gc(&self, groups: Vec<RaftLogGCTask>) -> Result<usize> {
@@ -238,7 +326,10 @@ impl RaftEngine for RocksEngine {
         }
         // TODO: disable WAL here.
         if !WriteBatch::is_empty(&raft_wb) {
-            raft_wb.write()?;
+            let mut opts = WriteOptions::default();
+            opts.set_disable_wal(true);
+            opts.set_sync(false);
+            raft_wb.write_opt(&opts)?;
         }
         Ok(total)
     }
@@ -248,7 +339,10 @@ impl RaftEngine for RocksEngine {
         let total = self.gc_impl(raft_group_id, from, to, &mut raft_wb)?;
         // TODO: disable WAL here.
         if !WriteBatch::is_empty(&raft_wb) {
-            raft_wb.write()?;
+            let mut opts = WriteOptions::default();
+            opts.set_disable_wal(true);
+            opts.set_sync(false);
+            raft_wb.write_opt(&opts)?;
         }
         Ok(total)
     }
@@ -298,7 +392,8 @@ impl RaftLogBatch for RocksWriteBatch {
     }
 
     fn put_raft_state(&mut self, raft_group_id: u64, state: &RaftLocalState) -> Result<()> {
-        self.put_msg(&keys::raft_state_key(raft_group_id), state)
+        self.put_msg(&keys::raft_state_key(raft_group_id), state);
+        Ok(())
     }
 
     fn persist_size(&self) -> usize {

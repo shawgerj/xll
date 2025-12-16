@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use engine_traits::{
-    Error, IterOptions, Iterable, KvEngine, Peekable, ReadOptions, Result, SyncMutable,
+    Error, IterOptions, Iterable, KvEngine, Peekable, ReadOptions, Result, SyncMutable, ALL_CFS,
 };
 use rocksdb::{DBIterator, Writable, DB};
 
@@ -17,14 +17,17 @@ use crate::rocks_metrics::{
     flush_engine_ticker_metrics,
 };
 use crate::rocks_metrics_defs::{
-    ENGINE_HIST_TYPES, ENGINE_TICKER_TYPES, TITAN_ENGINE_HIST_TYPES, TITAN_ENGINE_TICKER_TYPES,
+    ENGINE_HIST_TYPES,
+    ENGINE_TICKER_TYPES, //TITAN_ENGINE_HIST_TYPES, TITAN_ENGINE_TICKER_TYPES,
 };
 use crate::util::get_cf_handle;
+use crate::RocksWOTR;
 use crate::{RocksEngineIterator, RocksSnapshot};
 
 #[derive(Clone, Debug)]
 pub struct RocksEngine {
     db: Arc<DB>,
+    wotr: Option<Arc<RocksWOTR>>,
     shared_block_cache: bool,
 }
 
@@ -32,6 +35,7 @@ impl RocksEngine {
     pub fn from_db(db: Arc<DB>) -> Self {
         RocksEngine {
             db,
+            wotr: None,
             shared_block_cache: false,
         }
     }
@@ -63,6 +67,14 @@ impl RocksEngine {
     pub fn set_shared_block_cache(&mut self, enable: bool) {
         self.shared_block_cache = enable;
     }
+
+    pub fn set_wotr(&mut self, logobj: Arc<RocksWOTR>) {
+        self.wotr = Some(logobj);
+    }
+
+    pub fn have_wotr(&self) {
+        dbg!(&self.wotr);
+    }
 }
 
 impl KvEngine for RocksEngine {
@@ -73,7 +85,8 @@ impl KvEngine for RocksEngine {
     }
 
     fn sync(&self) -> Result<()> {
-        self.db.sync_wal().map_err(Error::Engine)
+	let handles: Vec<_> = ALL_CFS.iter().map(|name| get_cf_handle(&self.db, name).unwrap()).collect();
+        self.db.flush_cfs(&handles, true).map_err(Error::Engine)
     }
 
     fn flush_metrics(&self, instance: &str) {
@@ -86,17 +99,17 @@ impl KvEngine for RocksEngine {
                 flush_engine_histogram_metrics(*t, v, instance);
             }
         }
-        if self.db.is_titan() {
-            for t in TITAN_ENGINE_TICKER_TYPES {
-                let v = self.db.get_and_reset_statistics_ticker_count(*t);
-                flush_engine_ticker_metrics(*t, v, instance);
-            }
-            for t in TITAN_ENGINE_HIST_TYPES {
-                if let Some(v) = self.db.get_statistics_histogram(*t) {
-                    flush_engine_histogram_metrics(*t, v, instance);
-                }
-            }
-        }
+        // if self.db.is_titan() {
+        //     for t in TITAN_ENGINE_TICKER_TYPES {
+        //         let v = self.db.get_and_reset_statistics_ticker_count(*t);
+        //         flush_engine_ticker_metrics(*t, v, instance);
+        //     }
+        //     for t in TITAN_ENGINE_HIST_TYPES {
+        //         if let Some(v) = self.db.get_statistics_histogram(*t) {
+        //             flush_engine_histogram_metrics(*t, v, instance);
+        //         }
+        //     }
+        // }
         flush_engine_properties(&self.db, instance, self.shared_block_cache);
         flush_engine_iostall_properties(&self.db, instance);
     }
@@ -115,20 +128,24 @@ impl Iterable for RocksEngine {
     type Iterator = RocksEngineIterator;
 
     fn iterator_opt(&self, opts: IterOptions) -> Result<Self::Iterator> {
+	let use_wotr = opts.use_wotr();
         let opt: RocksReadOptions = opts.into();
         Ok(RocksEngineIterator::from_raw(DBIterator::new(
             self.db.clone(),
             opt.into_raw(),
+	    use_wotr,
         )))
     }
 
     fn iterator_cf_opt(&self, cf: &str, opts: IterOptions) -> Result<Self::Iterator> {
+	let use_wotr = opts.use_wotr();
         let handle = get_cf_handle(&self.db, cf)?;
         let opt: RocksReadOptions = opts.into();
         Ok(RocksEngineIterator::from_raw(DBIterator::new_cf(
             self.db.clone(),
             handle,
             opt.into_raw(),
+	    use_wotr,
         )))
     }
 }
@@ -153,6 +170,28 @@ impl Peekable for RocksEngine {
         let v = self.db.get_cf_opt(handle, key, &opt.into_raw())?;
         Ok(v.map(RocksDBVector::from_raw))
     }
+
+    fn get_valuelog_opt(
+        &self,
+        readopts: &ReadOptions,
+        key: &[u8],
+    ) -> Result<Option<RocksDBVector>> {
+        let opt: RocksReadOptions = readopts.into();
+        let v = self.db.get_external(key, &opt.into_raw())?;
+        Ok(v.map(RocksDBVector::from_raw))
+    }
+
+    fn get_value_cf_valuelog_opt(
+        &self,
+        opts: &ReadOptions,
+        cf: &str,
+        key: &[u8],
+    ) -> Result<Option<RocksDBVector>> {
+        let opt: RocksReadOptions = opts.into();
+        let handle = get_cf_handle(&self.db, cf)?;
+        let v = self.db.get_external_cf(handle, key, &opt.into_raw())?;
+        Ok(v.map(RocksDBVector::from_raw))
+    }
 }
 
 impl SyncMutable for RocksEngine {
@@ -163,6 +202,17 @@ impl SyncMutable for RocksEngine {
     fn put_cf(&self, cf: &str, key: &[u8], value: &[u8]) -> Result<()> {
         let handle = get_cf_handle(&self.db, cf)?;
         self.db.put_cf(handle, key, value).map_err(Error::Engine)
+    }
+
+    fn put_valuelog(&self, key: &[u8], value: &[u8]) -> Result<usize> {
+        self.db.put_external(key, value).map_err(Error::Engine)
+    }
+
+    fn put_cf_valuelog(&self, cf: &str, key: &[u8], value: &[u8]) -> Result<usize> {
+        let handle = get_cf_handle(&self.db, cf)?;
+        self.db
+            .put_cf_external(handle, key, value)
+            .map_err(Error::Engine)
     }
 
     fn delete(&self, key: &[u8]) -> Result<()> {

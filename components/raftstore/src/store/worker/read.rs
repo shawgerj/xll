@@ -48,10 +48,10 @@ pub trait ReadExecutor<E: KvEngine> {
 
         let engine = self.get_engine();
         let mut resp = Response::default();
+
         let res = if !req.get_get().get_cf().is_empty() {
             let cf = req.get_get().get_cf();
-            engine
-                .get_value_cf(cf, &keys::data_key(key))
+            engine.get_value_cf_valuelog(cf, &keys::data_key(key))
                 .unwrap_or_else(|e| {
                     panic!(
                         "[region {}] failed to get {} with cf {}: {:?}",
@@ -59,10 +59,9 @@ pub trait ReadExecutor<E: KvEngine> {
                         log_wrappers::Value::key(key),
                         cf,
                         e
-                    )
-                })
+                    )})
         } else {
-            engine.get_value(&keys::data_key(key)).unwrap_or_else(|e| {
+            engine.get_valuelog(&keys::data_key(key)).unwrap_or_else(|e| {
                 panic!(
                     "[region {}] failed to get {}: {:?}",
                     region.get_id(),
@@ -71,10 +70,11 @@ pub trait ReadExecutor<E: KvEngine> {
                 )
             })
         };
-        if let Some(res) = res {
-            resp.mut_get().set_value(res.to_vec());
-        }
-
+        let value = match res {
+            None => { return Ok(resp) },
+            Some(value) => value,
+        };
+        resp.mut_get().set_value(value.to_vec());
         Ok(resp)
     }
 
@@ -857,7 +857,7 @@ mod tests {
         Receiver<RaftCommand<KvTestSnapshot>>,
     ) {
         let path = Builder::new().prefix(path).tempdir().unwrap();
-        let db = engine_test::kv::new_engine(path.path().to_str().unwrap(), None, ALL_CFS, None)
+        let db = engine_test::kv::new_engine(path.path(), None, ALL_CFS, None)
             .unwrap();
         let (ch, rx) = sync_channel(1);
         let mut reader = LocalReader::new(db, store_meta, ch);

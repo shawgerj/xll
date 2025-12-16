@@ -62,7 +62,7 @@ fn clear_raft_db(engine: &RocksEngine) -> Result<(), EngineError> {
     engine.sync()?;
 
     let mut count = 0;
-    engine.scan(&start_key, &end_key, false, |_, _| {
+    engine.scan(&start_key, &end_key, false, false, |_, _| {
         count += 1;
         Ok(true)
     })?;
@@ -168,6 +168,7 @@ fn run_dump_raftdb_worker(
                 &keys::raft_log_prefix(id),
                 &keys::raft_log_prefix(id + 1),
                 false,
+		false,
                 |key, value| {
                     let res = keys::decode_raft_key(key);
                     match res {
@@ -198,7 +199,7 @@ fn run_dump_raftdb_worker(
                                     .append(region_id, std::mem::take(&mut entries))
                                     .unwrap();
 
-                                let size = new_engine.consume(&mut batch, false).unwrap();
+                                let (size, _offsets) = new_engine.consume(&mut batch, false).unwrap();
                                 count_size.fetch_add(size, Ordering::Relaxed);
                             }
                             Ok(true)
@@ -208,7 +209,7 @@ fn run_dump_raftdb_worker(
             )
             .unwrap();
     }
-    let size = new_engine.consume(&mut batch, false).unwrap();
+    let (size, _offsets) = new_engine.consume(&mut batch, false).unwrap();
     count_size.fetch_add(size, Ordering::Relaxed);
 }
 
@@ -293,7 +294,7 @@ fn run_dump_raft_engine_worker(
                     .fetch_entries_to(id, begin, end, Some(BATCH_THRESHOLD), &mut entries)
                     .unwrap() as u64;
                 batch.append(id, entries).unwrap();
-                let size = new_engine.consume(&mut batch, false).unwrap();
+                let (size, _offsets) = new_engine.consume(&mut batch, false).unwrap();
                 count_size.fetch_add(size, Ordering::Relaxed);
             }
         }
