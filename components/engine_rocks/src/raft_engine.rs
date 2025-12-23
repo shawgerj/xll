@@ -6,14 +6,17 @@ use crate::{util, RocksEngine, RocksWriteBatch};
 use engine_traits::{
     Error, Iterable, KvEngine, MiscExt, Mutable, Peekable, RaftEngine, RaftEngineReadOnly,
     RaftLogBatch, RaftLogGCTask, Result, SyncMutable, WriteBatch, WriteBatchExt, WriteOptions,
-    CF_DEFAULT,
+    CF_DEFAULT, CF_RAFT,
 };
 use crate::db_vector::RocksDBVector;
 use kvproto::raft_serverpb::RaftLocalState;
+use kvproto::raft_cmdpb::{RaftCmdRequest, CmdType};
 use protobuf::Message;
 use raft::eraftpb::Entry;
 use tikv_util::{box_err, box_try};
+use std::convert::TryInto;
 use std::ops::Deref;
+use std::mem;
 
 const RAFT_LOG_MULTI_GET_CNT: u64 = 8;
 
@@ -153,36 +156,206 @@ impl RaftEngineReadOnly for RocksEngine {
         Ok(())
     }
 }
-impl RocksEngine {
-    fn gc_impl(
-        &self,
-        raft_group_id: u64,
-        mut from: u64,
-        to: u64,
-        raft_wb: &mut RocksWriteBatch,
-    ) -> Result<usize> {
-        if from == 0 {
-            let start_key = keys::raft_log_key(raft_group_id, 0);
-            let prefix = keys::raft_log_prefix(raft_group_id);
-            match self.seek(&start_key)? {
-                Some((k, _)) if k.starts_with(&prefix) => from = box_try!(keys::raft_log_index(&k)),
-                // No need to gc.
-                _ => return Ok(0),
-            }
-        }
-        if from >= to {
-            return Ok(0);
-        }
 
-        for idx in from..to {
-            let key = keys::raft_log_key(raft_group_id, idx);
-            raft_wb.delete(&key)?;
-            if raft_wb.count() >= Self::WRITE_BATCH_MAX_KEYS * 2 {
-                raft_wb.write()?;
-                raft_wb.clear();
+fn gc_eligible(key: &[u8], end: u64) -> bool {
+    let (_region_id, index) = keys::decode_raft_log_key(key).unwrap();
+    index < end
+}
+
+fn round_down(n: usize, k: usize) -> usize {
+    return n - (n % k)
+}
+
+impl RocksEngine {
+    fn get_offset_or_zero(&self, key: &[u8]) -> usize {
+	match self.get_value(key).unwrap() {
+	    None => 0,
+	    Some(v) => {
+		if v.len() != 8 {
+		    panic!("key should hold a value 8 bytes long, got {}", v.len());
+		}
+		usize::from_ne_bytes(v[0..8].try_into().unwrap())
+	    }
+	}
+    }
+    
+    // shawgerj: rather than seek and scan in Raft-LSM, we need to seek and scan the log. 
+    fn gc_impl<E: KvEngine>(
+        &self,
+        _raft_group_id: u64,
+        mut _from: u64,
+        to: u64, // equals persisted applied index due to prior sync
+        raft_wb: &mut RocksWriteBatch,
+	kv: &E,
+    ) -> Result<usize> {
+	let mut logtail: usize = self.get_offset_or_zero(b"logtail");
+	let mut old_logtail: usize = self.get_offset_or_zero(b"logtailold");
+	old_logtail = round_down(old_logtail, 4096);
+
+	// we defer deallocate to the beginning of next call to gc to avoid an extra sync
+	self.wotr().deallocate(old_logtail, logtail - old_logtail).unwrap();
+	old_logtail = logtail;
+	let mut total = 0;
+	
+	let iter = self.wotr().wotr_iter_init().unwrap();
+	let _ = iter.seek(logtail.try_into().unwrap());
+
+	let mut kv_wb = kv.write_batch();
+
+	while iter.valid().unwrap() > 0 {
+	    // original gc_impl does this too
+	    // we just limit how much gc happens in one go
+	    if raft_wb.count() >= Self::WRITE_BATCH_MAX_KEYS * 3 {
+		break;
+	    }
+	    let key = unsafe {
+		std::slice::from_raw_parts(iter.key().unwrap(),
+					   iter.key_size().unwrap() as usize)
+	    };
+
+	    let value = unsafe {
+		std::slice::from_raw_parts(iter.value().unwrap(),
+					   iter.value_size().unwrap() as usize)
+	    };
+
+	    // not a raft entry: write the k-v again at log head
+	    if !keys::is_raft_key(&key) {
+		// must verify existing offset of key in raft-lsm
+		let loc = self.get_value(&key).unwrap().and_then(|n| {
+		    let bytes: &[u8] = &n;
+		    if bytes.len() != 8 {
+			panic!("key should hold a value 8 bytes long, got {}", bytes.len());
+		    }
+			    
+		    Some(usize::from_ne_bytes(bytes[0..8].try_into().unwrap()))
+		});
+
+		if let Some(loc) = loc {
+		    if loc == iter.position().unwrap() as usize {
+			let offset = self.wotr()
+			    .write_entry(key, value, iter.get_cfid().unwrap())
+			    .unwrap();
+			let offset_bytes: [u8; 8] = usize::to_ne_bytes(offset.try_into().unwrap());
+			raft_wb.put(key, &offset_bytes).unwrap();
+		    }
+		}
+
+		let _ = iter.next();
+		logtail = iter.position().unwrap() as usize;
+		continue;
+	    }
+	    
+	    // if raft key can't be gc-ed we break out of here
+	    if !gc_eligible(&key, to) {
+		break;
+	    }
+	    
+	    // any valid data in the entry?
+	    let mut entry = Entry::default();
+	    entry.merge_from_bytes(&value).unwrap();
+
+	    let data = entry.get_data();
+	    let mut datasize = data.len();
+	    let mut entry_varint_len = 0;
+	    
+	    // same calculation as apply.rs:1112
+	    while datasize != 0 {
+		datasize >>= 7;
+		entry_varint_len += 1;
             }
-        }
-        Ok((to - from) as usize)
+
+	    // build list of all Put keys in the entry
+	    let mut putkeys: Vec<(Vec<u8>, u64, u64)> = Vec::new();
+	    if !data.is_empty() {
+		let mut cmd = RaftCmdRequest::default();
+		cmd.merge_from_bytes(data).unwrap_or_else(|e| {
+		    panic!("log data unexpected at pos {}: {:?}",
+			   iter.position().unwrap(), e);
+		});
+		if !cmd.has_admin_request() {
+		    let requests = cmd.get_requests();
+		    for req in requests {
+			let cmd_type = req.get_cmd_type();
+			match cmd_type {
+			    CmdType::Put => {
+				let k = req.get_put().get_key();
+				let k = keys::data_key(k);
+				// calculate offset like apply.rs:1590
+				let offset = req.get_put().get_value_offset() + 19 + 24 + entry_varint_len + key.len() as u64;
+				let length = req.get_put().get_value().len().try_into().unwrap();
+				
+				putkeys.push((k, offset, length));
+			    },
+			    _ => continue,
+			};
+		    }
+		}
+	    }
+
+	    raft_wb.delete(&key.to_vec());
+	    total += 1;
+
+	    // keys are live (or valid) if their loc matches in kv_lsm
+	    let valid_keys: Vec<(Vec<u8>, u64, u64)> = putkeys
+		.iter()
+		.filter_map(|(k, partial_offset, length)| {
+		    match kv.get_value(&k).unwrap() {
+			None => {
+			    println!("key should be found in kv-lsm {:?}", k);
+			    None
+			}
+			Some(v) => {
+			    if v.len() != 16 {
+				panic!("key should hold a 16-byte value, got {}", v.len())
+			    }
+			    let loc = u64::from_ne_bytes(v[0..8].try_into().unwrap());
+			    if partial_offset + iter.position().unwrap() == loc {
+				Some((k.clone(), *partial_offset, *length))
+			    } else {
+				None
+			    }
+			}
+		    }
+		}).collect();
+
+	    // if there is at least one valid key, write the entry to the head of the
+	    // log, and update all the valid keys in the entry in kv_lsm
+	    if let Some(offset) = valid_keys.first().map(|_| {
+		self.wotr()
+		    .write_entry(&key, value, iter.get_cfid().unwrap())
+		    .unwrap()
+	    }) {
+		for (k, partial_offset, length) in valid_keys {
+		    let v: [u8; 16] = unsafe {
+			mem::transmute([partial_offset + offset as u64, length])
+		    };
+		    
+		    kv_wb.put(&k, &v).unwrap();
+		}
+	    }
+
+	    let _ = iter.next();
+	    logtail = iter.position().unwrap() as usize;
+	}
+
+	// valid log entries have already re-appended to log
+	// this deletes gc-ed raft keys from raft-lsm
+	// update logtail
+	let newtail: [u8; 8] = usize::to_ne_bytes(logtail);
+	let oldtail: [u8; 8] = usize::to_ne_bytes(old_logtail);
+
+	raft_wb.put_cf(CF_DEFAULT, "logtail".as_bytes(), &newtail).unwrap();
+	raft_wb.put_cf(CF_DEFAULT, "logtailold".as_bytes(), &oldtail).unwrap();
+
+	// no sync here - it is guaranteed to happen before next gc, and we don't fallocate until next gc either
+        raft_wb.write().unwrap();
+        raft_wb.clear();
+	// put new kv-keys in kv-lsm
+	kv_wb.write().unwrap();
+
+	// sync log
+	self.wotr().sync().unwrap();
+	Ok(total as usize)
     }
 }
 
@@ -318,11 +491,11 @@ impl RaftEngine for RocksEngine {
         Ok(())
     }
 
-    fn batch_gc(&self, groups: Vec<RaftLogGCTask>) -> Result<usize> {
+    fn batch_gc<E: KvEngine>(&self, groups: Vec<RaftLogGCTask>, kv_engine: &E) -> Result<usize> {
         let mut total = 0;
         let mut raft_wb = self.write_batch_with_cap(4 * 1024);
         for task in groups {
-            total += self.gc_impl(task.raft_group_id, task.from, task.to, &mut raft_wb)?;
+            total += self.gc_impl(task.raft_group_id, task.from, task.to, &mut raft_wb, kv_engine)?;
         }
         // TODO: disable WAL here.
         if !WriteBatch::is_empty(&raft_wb) {
@@ -334,9 +507,9 @@ impl RaftEngine for RocksEngine {
         Ok(total)
     }
 
-    fn gc(&self, raft_group_id: u64, from: u64, to: u64) -> Result<usize> {
+    fn gc<E: KvEngine>(&self, raft_group_id: u64, from: u64, to: u64, kv_engine: &E) -> Result<usize> {
         let mut raft_wb = self.write_batch_with_cap(1024);
-        let total = self.gc_impl(raft_group_id, from, to, &mut raft_wb)?;
+        let total = self.gc_impl(raft_group_id, from, to, &mut raft_wb, kv_engine)?;
         // TODO: disable WAL here.
         if !WriteBatch::is_empty(&raft_wb) {
             let mut opts = WriteOptions::default();
