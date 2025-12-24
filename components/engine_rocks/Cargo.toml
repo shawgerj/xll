@@ -49,6 +49,7 @@ raft = { version = "0.6.0", default-features = false, features = ["protobuf-code
 protobuf = "2"
 fail = "0.5"
 case_macros = { path = "../case_macros" }
+rand = "0.8"
 
 [dependencies.rocksdb]
 path = "/software/rust-rocksdb-1"

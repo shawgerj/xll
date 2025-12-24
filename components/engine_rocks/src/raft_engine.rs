@@ -17,6 +17,8 @@ use tikv_util::{box_err, box_try};
 use std::convert::TryInto;
 use std::ops::Deref;
 use std::mem;
+use rand::prelude::*;
+use rand::Rng;
 
 const RAFT_LOG_MULTI_GET_CNT: u64 = 8;
 
@@ -188,6 +190,8 @@ impl RocksEngine {
         raft_wb: &mut RocksWriteBatch,
 	kv: &E,
     ) -> Result<usize> {
+	let mut rng = rand::thread_rng();
+	let gc_hitrate: f64 = 0.0;
 	let mut logtail: usize = self.get_offset_or_zero(b"logtail");
 	let mut old_logtail: usize = self.get_offset_or_zero(b"logtailold");
 	old_logtail = round_down(old_logtail, 4096);
@@ -232,11 +236,14 @@ impl RocksEngine {
 
 		if let Some(loc) = loc {
 		    if loc == iter.position().unwrap() as usize {
-			let offset = self.wotr()
-			    .write_entry(key, value, iter.get_cfid().unwrap())
-			    .unwrap();
-			let offset_bytes: [u8; 8] = usize::to_ne_bytes(offset.try_into().unwrap());
-			raft_wb.put(key, &offset_bytes).unwrap();
+			// simulate hit rate
+			if (rng.gen_range(0.0..1.0) as f64) < gc_hitrate {
+			    let offset = self.wotr()
+				.write_entry(key, value, iter.get_cfid().unwrap())
+				.unwrap();
+			    let offset_bytes: [u8; 8] = usize::to_ne_bytes(offset.try_into().unwrap());
+			    raft_wb.put(key, &offset_bytes).unwrap();
+			}
 		    }
 		}
 
